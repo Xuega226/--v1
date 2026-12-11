@@ -210,6 +210,71 @@ class WorldBookManagerTests(unittest.TestCase):
         finished = self.manager.wait_warmup(timeout=2)
         self.assertEqual(finished["state"], "ready")
 
+    def test_startup_warmup_autostarts_vector_db_before_index_check(self):
+        events = []
+
+        class RecordingStore(FakeVectorStore):
+            def ensure_collection(self, dimension):
+                events.append("collection")
+                super().ensure_collection(dimension)
+
+        class FakeAutostart:
+            def ensure_running(self):
+                events.append("autostart")
+                return {
+                    "ok": True,
+                    "action": "started-container",
+                    "message": "已启动 Qdrant 容器 unnameko-qdrant",
+                    "elapsed": 0.1,
+                }
+
+        manager = WorldBookManager(
+            db_path=str(Path(self.temp.name) / "autostart.db"),
+            books_dir=str(self.books),
+            qdrant_url="http://unused",
+            collection="test",
+            embed_model="unused",
+            embedder=self.embedder,
+            vector_store=RecordingStore(),
+            vector_db_autostart=FakeAutostart(),
+            top_k=8,
+            context_tokens=1200,
+            rule_tokens=400,
+        )
+        status = manager.start_warmup(background=False)
+        self.assertEqual(status["state"], "ready")
+        self.assertEqual(events, ["autostart", "collection"])
+        self.assertEqual(
+            manager.status("10001")["vector_db"]["action"], "started-container"
+        )
+        handled, reply = manager.handle_command("10001", "/world status", True)
+        self.assertTrue(handled)
+        self.assertIn("向量库自启", reply)
+
+    def test_vector_db_autostart_failure_does_not_block_warmup(self):
+        class FailingAutostart:
+            def ensure_running(self):
+                raise RuntimeError("docker unavailable")
+
+        manager = WorldBookManager(
+            db_path=str(Path(self.temp.name) / "autostart-fail.db"),
+            books_dir=str(self.books),
+            qdrant_url="http://unused",
+            collection="test",
+            embed_model="unused",
+            embedder=self.embedder,
+            vector_store=FakeVectorStore(),
+            vector_db_autostart=FailingAutostart(),
+            top_k=8,
+            context_tokens=1200,
+            rule_tokens=400,
+        )
+        status = manager.start_warmup(background=False)
+        self.assertEqual(status["state"], "ready")
+        report = manager.status("10001")["vector_db"]
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["action"], "error")
+
 
 if __name__ == "__main__":
     unittest.main()

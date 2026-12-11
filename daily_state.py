@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import json
 import os
@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from activity_ledger import ActivityLedger
+from atomic_io import atomic_write_json
 
 
 _BLOCKS = (
@@ -89,7 +90,12 @@ class DailyStateManager:
                 or len(self._state.get("schedule", [])) != len(_BLOCKS)
             )
             if changed_day:
-                self._state = self._new_day(date_text, now)
+                previous_date = str(self._state.get("date", ""))
+                self._state = self._new_day(
+                    date_text,
+                    now,
+                    previous_date=previous_date,
+                )
 
             previous = str(self._state.get("activity", ""))
             manual_until = float(self._state.get("manual_until", 0.0))
@@ -197,6 +203,7 @@ class DailyStateManager:
         return self.tick(now)
 
     def context(self, *, public: bool = False, now: float | None = None) -> str:
+        now = time.time() if now is None else float(now)
         state = self.tick(now)
         activity = str(state["activity"])
         if public and state.get("activity_kind") == "manual" and activity not in _PUBLIC_ACTIVITIES:
@@ -207,8 +214,27 @@ class DailyStateManager:
                 f"精力：{self._level(state['energy'])}。这些是系统实际记录的数字生活状态，"
                 "只能写成抽象感受，不得扩写成现实世界经历。"
             )
+        local = datetime.fromtimestamp(now)
+        weekday = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")[
+            local.weekday()
+        ]
+        yesterday = (local.date() - timedelta(days=1)).isoformat()
+        tomorrow = (local.date() + timedelta(days=1)).isoformat()
+        rollover_from = str(state.get("rollover_from", ""))
+        rollover_note = ""
+        if rollover_from:
+            rollover_note = (
+                f"系统已自动检测到自然日变化：日期已从 {rollover_from} 切换到 {state['date']}。\n"
+            )
         recent = "、".join(item["summary"] for item in state.get("recent_events", [])[-3:]) or "暂时没有新事件"
         return (
+            "【当前本地时间与自然日边界】\n"
+            f"当前本地时间：{local.strftime('%Y-%m-%d %H:%M')}（{weekday}）。\n"
+            f"相对日期基准：昨天={yesterday}；今天={state['date']}；明天={tomorrow}。\n"
+            f"{rollover_note}"
+            "即使主人没有提醒，也必须知道当前已经到了上述日期。\n"
+            "必须按这组日期理解本轮以及历史对话里的“昨天、今天、明天”等相对说法；"
+            "历史消息中的相对日期属于消息说出时的那一天，不得因为会话持续存在就把旧的“今天”沿用到当前自然日。\n\n"
             "【未名子当前真实生活状态】\n"
             f"日期：{state['date']}；现在：{state['activity']}；心情：{state['mood']}；"
             f"精力：{self._level(state['energy'])}；专注：{self._level(state['focus'])}；"
@@ -221,7 +247,13 @@ class DailyStateManager:
         state = self.tick(now)
         return {"activity": state["activity"], "mood": state["mood"], "context": self.context(public=True, now=now)}
 
-    def _new_day(self, date_text: str, now: float) -> dict[str, Any]:
+    def _new_day(
+        self,
+        date_text: str,
+        now: float,
+        *,
+        previous_date: str = "",
+    ) -> dict[str, Any]:
         seed = int(hashlib.sha256(date_text.encode("utf-8")).hexdigest()[:16], 16)
         rng = random.Random(seed)
         local = datetime.fromtimestamp(now)
@@ -236,7 +268,7 @@ class DailyStateManager:
                 "kind": kind,
             })
         current = next(item for item in schedule if item["start"] <= local.hour < item["end"])
-        return {
+        state = {
             "version": 1,
             "date": date_text,
             "location": "主人的电脑",
@@ -253,6 +285,16 @@ class DailyStateManager:
             "recent_events": [],
             "updated_at": now,
         }
+        try:
+            previous = datetime.strptime(previous_date, "%Y-%m-%d").date()
+            current = datetime.strptime(date_text, "%Y-%m-%d").date()
+            elapsed_days = (current - previous).days
+            if elapsed_days > 0:
+                state["rollover_from"] = previous_date
+                state["rollover_days"] = elapsed_days
+        except (TypeError, ValueError):
+            pass
+        return state
 
     def _schedule_block(self, hour: int) -> dict[str, Any]:
         return next(item for item in self._state["schedule"] if item["start"] <= hour < item["end"])
@@ -327,10 +369,7 @@ class DailyStateManager:
 
     def _save(self):
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        temp_path = self.path + ".tmp"
-        with open(temp_path, "w", encoding="utf-8") as file:
-            json.dump(self._state, file, ensure_ascii=False, indent=2)
-        os.replace(temp_path, self.path)
+        atomic_write_json(self.path, self._state, indent=2)
 
     @staticmethod
     def _clamp(value: float) -> float:

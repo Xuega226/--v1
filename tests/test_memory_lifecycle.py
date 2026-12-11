@@ -19,6 +19,45 @@ class MemoryLifecycleTests(unittest.TestCase):
         self.manager.stop()
         self.tempdir.cleanup()
 
+    def test_completed_exam_replaces_pending_event_across_scopes_and_survives_reload(self):
+        old = self.manager.capture(subject_id="owner", text="我明天考教资", scope_id="group",
+                                   is_owner=True, now=1000)[0]
+        new = self.manager.capture(subject_id="owner", text="我考完教资了，把考教资从我待办事项里拿出去",
+                                   scope_id="private", is_owner=True, message_id="done", now=2000)
+        self.assertEqual(1, len(new))
+        self.assertEqual("episode", new[0]["kind"])
+        self.assertEqual(old["memory_id"], new[0]["supersedes_id"])
+        restored = MemoryLifecycleManager(self.path)
+        snapshot = restored.retrieve(subject_id="owner", query="教资", scope_id="desktop", now=3000)
+        self.assertIn("考完教资", snapshot.prompt)
+        self.assertNotIn("明天考教资", snapshot.prompt)
+        self.assertNotIn("通过", snapshot.prompt)
+        self.assertEqual({old["memory_id"]: "resolved"}, restored.open_loop_states(
+            subject_id="owner", memory_ids=[old["memory_id"]]))
+        self.assertEqual([], restored.capture(subject_id="owner", text="我考完教资了",
+                                             scope_id="private", is_owner=True, message_id="done", now=3001))
+
+    def test_completion_does_not_change_another_person_or_newer_plan(self):
+        old = self.manager.capture(subject_id="owner", text="我明天考教资", scope_id="group",
+                                   is_owner=True, now=2000)[0]
+        self.manager.capture(subject_id="other", text="我考完教资了", scope_id="group", now=3000)
+        self.manager.capture(subject_id="owner", text="我考完教资了", scope_id="group", now=1000)
+        self.assertEqual({old["memory_id"]: "active", "missing": "missing"}, self.manager.open_loop_states(
+            subject_id="owner", memory_ids=[old["memory_id"], "missing"]))
+
+    def test_negative_and_hypothetical_completion_preserve_pending_exam(self):
+        old = self.manager.capture(subject_id="owner", text="我明天考教资", scope_id="group",
+                                   is_owner=True, now=1000)[0]
+        for text in ("我还没考完教资", "等我考完教资再说", "我朋友考完教资了"):
+            self.manager.capture(subject_id="owner", text=text, scope_id="group", is_owner=True, now=2000)
+        self.assertEqual("active", self.manager.open_loop_states(
+            subject_id="owner", memory_ids=[old["memory_id"]])[old["memory_id"]])
+
+    def test_pending_plan_has_original_date_in_prompt(self):
+        self.manager.capture(subject_id="owner", text="我明天考教资", scope_id="group", is_owner=True, now=1000)
+        snapshot = self.manager.retrieve(subject_id="owner", query="教资", scope_id="group", now=2000)
+        self.assertIn("相对日期以记录日为准", snapshot.prompt)
+
     def test_explicit_owner_facts_are_extracted_persisted_and_retrieved(self):
         stored = self.manager.capture(
             subject_id="owner",

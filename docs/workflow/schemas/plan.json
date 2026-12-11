@@ -1,0 +1,15 @@
+{
+  "type": "object",
+  "properties": {
+    "title": {"type": "string"},
+    "goal": {"type": "string"},
+    "allowed_files": {"type": "array", "items": {"type": "string"}},
+    "reference_files": {"type": "array", "items": {"type": "string"}},
+    "steps": {"type": "array", "items": {"type": "string"}},
+    "checks": {"type": "array", "items": {"type": "string"}},
+    "success_criteria": {"type": "array", "items": {"type": "string"}},
+    "stop_conditions": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["title", "goal", "allowed_files", "reference_files", "steps", "checks", "success_criteria", "stop_conditions"],
+  "additionalProperties": false
+}

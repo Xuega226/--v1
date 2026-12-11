@@ -13,5 +13,9 @@
   <ItemGroup>
     <Resource Include="Assets\unnameko.png" />
     <Resource Include="Assets\Expressions\*.png" />
+    <InternalsVisibleTo Include="Unnameko.Desktop.SmokeTests" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="NAudio" Version="2.3.0" />
   </ItemGroup>
 </Project>

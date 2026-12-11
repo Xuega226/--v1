@@ -15,6 +15,8 @@ import time
 import uuid
 from typing import Any, Callable
 
+from atomic_io import atomic_replace
+
 
 _DENIED_SUFFIXES = {
     ".bat", ".cmd", ".com", ".cpl", ".dll", ".exe", ".hta", ".js",
@@ -1098,7 +1100,7 @@ class DesktopTaskManager:
                             stream.write(content)
                             stream.flush()
                             os.fsync(stream.fileno())
-                        os.replace(temporary, target)
+                        atomic_replace(str(temporary), str(target))
                     finally:
                         temporary.unlink(missing_ok=True)
                     success = True

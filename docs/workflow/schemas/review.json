@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {"type": "string", "enum": ["pass", "rework", "blocked"]},
+    "summary": {"type": "string"},
+    "evidence": {"type": "array", "items": {"type": "string"}},
+    "findings": {"type": "array", "items": {"type": "string"}},
+    "required_changes": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["verdict", "summary", "evidence", "findings", "required_changes"],
+  "additionalProperties": false
+}

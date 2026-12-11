@@ -24,6 +24,7 @@ import random
 import socket
 import threading
 import time
+import traceback
 import urllib.request
 import urllib.error
 
@@ -412,6 +413,7 @@ class WeChatAdapter:
             handler(*args)
         except Exception as e:
             print(f"[WeChatAdapter] 消息回调异常: {type(e).__name__}: {e}")
+            traceback.print_exc()
 
     # ── 辅助方法 ──────────────────────────────────────────
 

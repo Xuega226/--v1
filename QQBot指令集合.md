@@ -2,6 +2,9 @@
 
 本文档按当前项目代码整理，适用于 QQ 群聊与 QQ 私聊。
 
+> 启动与运维：双击 **`未名子控制台.lnk`**（按键菜单）或运行 **`unnameko.ps1`**（命令行版本）
+> 来启停 QQBot 与桌宠、查看真实状态。详见第 13 节。
+
 ## 1. 使用约定
 
 ### 1.1 怎样确保她回应
@@ -47,7 +50,8 @@
 
 - 风险判断、注意力判断、社交状态和大部分斜杠命令在本地完成，不消耗聊天模型 token。
 - 自然语言工具请求通常需要模型先理解意图，因此会消耗少量聊天 token。
-- OCR、Qwen3-VL、TTS 和向量检索在本机运行，不消耗 DeepSeek 的生成 token；它们的精简结果会进入最终回答上下文。
+- TTS 和向量检索在本机运行，不消耗 DeepSeek 的生成 token；它们的精简结果会进入最终回答上下文。
+- 图片识别已改为调用 DeepSeek 原生读图接口，会消耗少量 token；本地不再运行 OCR 或视觉模型。
 
 ## 2. 群聊基础命令
 
@@ -58,11 +62,13 @@
 | `/clearall` | 主人 | 清空当前程序管理的全部群聊与私聊 Agent 会话 |
 | `/vision` | 所有人 | 查看图片识别服务状态 |
 | `/vision status` | 所有人 | 与 `/vision` 相同 |
+| `/日记 ...` | 查看所有人；增删改仅主人 | 按现实日期记录重大事项，用法见第 12 节 |
 
 注意：
 
 - `/reset` 只清理当前群的模型对话历史，不会清理人物关系、风险、世界书、角色卡或跑团存档。
 - `/clearall` 只清理 Agent 会话，不会删除社交状态、风险文件、世界书数据库或跑团数据。
+- 日记是长期记录，`/reset` 与 `/clearall` 都不会动它；要删只能 `/日记 删除 编号`。
 - 群内所有成员共享当前群的 Agent 上下文；不同群的即时话题与 Agent 会话彼此隔离。
 
 ## 3. 社交状态与情绪命令
@@ -214,6 +220,29 @@
 
 世界书向量模型默认会在 Bot 启动后立刻后台预热，不再等第一条消息才加载。日志出现“向量检索预热完成”后，首轮对话可以直接检索。`/world status` 可查看预热状态，主人也可以使用 `/world warmup` 手动重新预热。若希望启动流程等待模型完全就绪，可把 `.env` 中的 `WORLD_BOOK_PRELOAD_BACKGROUND` 设为 `false`；默认 `true` 会让 QQ 连接与模型加载并行进行。
 
+### 3.6 戳一戳回应
+
+戳一戳（poke）走独立入口：适配器只分发"目标是她本人"的戳一戳，群友之间互相戳不会触发。默认私聊和群聊都会回应，并允许回戳：
+
+- **情绪升级**：同一会话最近 `QQ_POKE_SPAM_WINDOW`（默认 180 秒）内被戳 `QQ_POKE_ANNOYED_AT`（默认 3）次开始不耐烦，达到 `QQ_POKE_ANGRY_AT`（默认 6）次真正生气；生气状态保持 `QQ_POKE_ANGER_SECONDS`（默认 600 秒），期间再被戳仍按生气语气回应。生气会明显变凶，但不会辱骂、威胁现实伤害或真的宣布永远不理人。
+- **防刷屏**：同一用户两次回应至少间隔 `QQ_POKE_REPLY_COOLDOWN`（默认 2 秒）；冷却期内虽然不逐条回复，但戳的次数照常计入情绪，所以连点会让她更生气。
+- **回戳**：`QQ_POKE_BACK=true`（默认）时会回戳对方一次，同一会话两次回戳至少间隔 `QQ_POKE_BACK_COOLDOWN`（默认 2 秒）。
+- **状态**：保存在 `qq_sessions/poke_state.json`，重启后保留计数与生气状态；`QQ_POKE_ENABLED=false` 可整体关闭。
+- 已被风险系统屏蔽的群友戳她时仍保持静默；回应失败时退回本地模板，不重复刷屏。
+
+回应内容由 Agent 结合当前关系快照、行为模式和情绪生成；群里回应会 @ 戳她的人，私聊则直接回复。
+
+每个"会话 + 用户"独立计数，不同人互不叠加；对方身份决定容忍度和回应姿态：
+
+| 对方身份 | 不耐烦阈值 | 生气阈值 | 回戳 | 语气 |
+|---|---|---|---|---|
+| 主人 | 6 次 | 12 次 | 允许，生气时也回戳 | 撒娇/傲娇，嘴硬心软，基本不真生气 |
+| 比较熟悉的群友/朋友 | 4 次 | 8 次 | 允许，生气后不回 | 自然互动、轻吐槽，可以互怼 |
+| 普通群友/刚认识 | 3 次 | 6 次 | 允许，生气后不回 | 保持距离感，连戳先不耐烦 |
+| 保持警惕/有些疏远 | 2 次 | 4 次 | 不回戳 | 冷淡简短，可以警告但不辱骂 |
+
+阈值以 `QQ_POKE_ANNOYED_AT` / `QQ_POKE_ANGRY_AT`（普通群友档）为基准按身份缩放；关系身份来自社交状态的熟悉度与警戒等级，主人身份来自主人 QQ 号配置。
+
 ## 4. 风险管理命令
 
 风险记录按“群号 + QQ号”保存。主人永远豁免自动风险计数。
@@ -274,7 +303,10 @@ qq_workspace/worldbooks/
 
 - 导入并不等于启用，导入后通常还需要 `/world use 名称`。
 - 世界书绑定按群保存；全局常驻世界书由程序配置决定。
-- Qdrant 离线时，关键词和永久规则仍可降级使用，但语义向量召回不可用。
+- 她启动时会自动加载向量库：Docker Desktop / `unnameko-qdrant` 容器没在跑会自动拉起，
+  再等待 Qdrant 就绪；最近一次自启结果可在 `/world status` 的“向量库自启”一行看到。
+  修好环境后可用 `/world warmup` 重试。
+- Qdrant 始终不可用时，关键词和永久规则仍可降级使用，但语义向量召回不可用。
 - 世界书更新后使用 `/world reload`，系统只会重新索引发生变化的条目。
 
 ## 6. 图片识别与发图
@@ -289,8 +321,7 @@ qq_workspace/worldbooks/
 返回内容包括：
 
 - 图片识别是否启用；
-- Qwen3-VL/Ollama 是否在线；
-- PaddleOCR 是否在线；
+- 读图模型与接口是否可达（DeepSeek 原生读图，无本地服务）；
 - 已缓存图片数量。
 
 ### 6.2 识别群聊图片
@@ -313,6 +344,17 @@ qq_workspace/worldbooks/
 
 跑团进行中，发给她的图片会自动尝试识别。每轮只处理第一张有效图片，结果按图片哈希缓存。
 
+#### 图片强加载（先发图、再单独让她看）
+
+如果先在群里发了图，隔一会儿才发一句"看看我刚才发的图"（这条消息本身不带图、也不是引用），她不会再回"没看到图"：
+
+- 她会回查最近聊天记录（默认最多 40 条）找图片，默认只取最近 1 张，且只认 6 小时内的图；
+- 提问里提到"我发的/我的图"时优先取提问者自己的图，否则取最新一张；她自己发的图排在最后；
+- 找到后重新走识别流程，并在提示里注明"这是刚才聊天记录里的图，不是本条消息附带的"；
+- 找不到图片时明确回"没找到可以识别的图片"，不会假装看到。
+
+可用 `.env` 调整：`QQ_VISION_STRONG_LOAD`（默认 `true`）、`QQ_VISION_STRONG_LOAD_AGE`（默认 `21600` 秒，即 6 小时）、`QQ_VISION_STRONG_LOAD_IMAGES`（默认 `1` 张）、`QQ_VISION_STRONG_LOAD_SCAN`（默认回查 `40` 条消息）。
+
 ### 6.3 让她发送图片或表情包
 
 这是自然语言工具请求，不是固定斜杠命令：
@@ -325,7 +367,193 @@ qq_workspace/worldbooks/
 
 她会搜索外部图片源并用 QQ 图片消息发送。外部图片源不可用、链接被拒绝或 NapCat 图片接口失败时，她应明确说明失败，而不是假装发送成功。
 
-## 7. 语音回复
+### 6.4 让她画一张新图（自然语言生图）
+
+不是斜杠命令，用自然语言说就行：
+
+```text
+@未名子 画一只戴红色蝴蝶结的白猫坐在窗台上，水彩风格
+@未名子 帮我生成一张赛博朋克风格的猫娘头像
+/ai 来一张雪地里的橘猫插画，暖色阳光
+```
+
+私聊直接说即可；群里需要 @她 或使用 `/ai`、`/ask`、`!ai`、`!ask` 前缀（和普通聊天一样，她不会对没点名的消息自动生图）。
+
+她会把需求交给模型，再由 `generate_image` 工具调用本机 ComfyUI 的 Z-Image 模型：
+
+1. 生成期间先回一句「正在画…稍等喵」，避免聊天看起来像卡死；
+2. 图片保存到 `generated_images/`，QQ 端以 Base64 图片发出，桌宠端直接在窗口里显示；
+3. 失败会明确说明原因（例如 ComfyUI 没启动、提示词为空、排队超时），不会假装画好。
+
+耗时与自动启动：
+
+- 服务已经暖机时通常十几秒；冷启动会自动拉起 ComfyUI（隐藏窗口），首次需要加载依赖和约 4.3GB 的模型，可能 1～3 分钟。
+- `.env` 相关配置：
+
+```text
+IMAGE_GEN_ENABLED=true            # 关掉生图：false
+IMAGE_GEN_AUTO_START=true         # 连不上 8188 时自动启动本机 ComfyUI
+IMAGE_GEN_COMFYUI_HOME=F:\ComfyUI_ZImage\ComfyUI_windows_portable
+IMAGE_GEN_START_TIMEOUT=300       # 等待服务就绪的上限（秒）
+IMAGE_GEN_OWNER_ONLY=false        # true = 只有主人能触发画图
+IMAGE_GEN_TIMEOUT=300             # 单张生成的超时（秒）
+IMAGE_GEN_QUEUE_WAIT=300          # 同时只画一张，后来者排队上限
+```
+
+- 自动启动失败时，会回退到「无法连接 ComfyUI」的明确报错；也可以手动双击 `F:\ComfyUI_ZImage\Start-ZImage-ComfyUI.bat`。
+- 想临时让别人别刷图，把 `IMAGE_GEN_OWNER_ONLY` 设为 `true`（需要重启机器人）；群友仍然是 @ 她才会触发。
+
+## 7. B站链接自动总结
+
+群里有人转发哔哩哔哩视频时，她会自己抓取视频资料，然后用**随机**的方式发一条**总结**或**感想**。
+
+### 7.1 她会怎么处理
+
+- 只要消息里有 B站链接（`bilibili.com/video/BV...`、`av` 号、`b23.tv` 短链，以及 QQ 分享卡片里的链接）就会处理，不需要 @她；
+- 抓取标题、UP 主、简介、分区、时长、播放数据和热评；配置了 `BILI_SESSDATA` 之后还能读字幕（人工 CC 或 B站的 AI 字幕）；
+- 总结模式会讲清这是什么视频、大概讲了什么；感想模式只说她自己怎么看，不复述简介；
+- 回复会引用原消息并 @ 转发的人；
+- 同一个人把同一个视频转发到不同的群，也只有第一次会被总结。
+
+如果你直接 @她并带上链接（例如“未名子看看这个 链接”），她不会另发一条总结，而是把抓到的资料带进正常回复里一起回答。
+
+### 7.2 不会刷屏的保证
+
+| 限制 | 默认值 |
+|------|--------|
+| 同一个视频只总结一次 | 30 天内（`BILI_DIGEST_RETENTION_DAYS`） |
+| 每个群的冷却 | 10 分钟（`BILI_DIGEST_COOLDOWN`） |
+| 每个群每小时上限 | 3 条（`BILI_DIGEST_HOURLY_MAX`） |
+| 单条消息最多处理 | 1 个视频（`BILI_DIGEST_MAX_LINKS`） |
+
+抓取失败、被B站风控拦截或模型不可用时，她**不会发言**，也不会占用“已经说过”的名额，之后转发同一个视频仍会重试。
+
+### 7.3 管理命令（主人专用）
+
+```text
+/bili
+/bili status
+```
+
+查看开关、模式、限频、已总结数量和字幕是否可用。
+
+```text
+/bili on
+/bili off
+```
+
+开启或关闭这个功能（群聊和私聊同时生效）。
+
+```text
+/bili mode summary
+/bili mode impression
+/bili mode random
+```
+
+固定只做总结、只发表感想，或恢复随机二选一。
+
+```text
+/bili reset
+/bili reset all
+```
+
+清空本群的冷却与计数；加 `all` 则同时清空所有“已总结视频”记录，方便重新测试。
+
+### 7.4 相关配置
+
+```text
+BILI_DIGEST_ENABLED=true
+BILI_DIGEST_MODE=summary
+BILI_DIGEST_COOLDOWN=600
+BILI_DIGEST_HOURLY_MAX=3
+BILI_DIGEST_PRIVATE_ENABLED=true
+BILI_DIGEST_MAX_CHARS=400
+BILI_SESSDATA=
+BILI_COOKIE=
+BILI_ASR_ENABLED=true
+BILI_ASR_MODEL_DIR=./whisper_models/small
+BILI_ASR_DEVICE=auto
+BILI_ASR_MAX_SECONDS=600
+BILI_ASR_MAX_CHARS=4000
+```
+
+`BILI_DIGEST_MODE` 支持 `summary`（只做总结）、`impression`（只做感想）、`random`（随机二选一）；设成 `summary` 时群里每次分享视频都会做**字幕总结**。
+
+字幕需要有效的 B站登录态：优先用 `BILI_SESSDATA` / `BILI_COOKIE`；如果它们没配置或已失效，会自动复用 7.5 节里她自己的小号 Cookie（`BILI_WATCH_COOKIE`）**只读**字幕，不会用这个 Cookie 发评论。2026 起 B站字幕接口需要 WBI 签名，代码里已经处理；字幕优先用 UP 主上传的人工 CC，没有时用 B站的 AI 字幕（机器识别，可能有错字），提示词里也会这样标注。
+
+**没有字幕的视频**（B站很多视频既没有人工 CC 也没有 AI 字幕）会启用本地 Whisper 转写兜底：下载音频、用项目自带的 `whisper_models/small` 转写成文字再总结，不需要联网下载模型。只转写前 `BILI_ASR_MAX_SECONDS` 秒，转写可能需要 20～60 秒；转写失败或关闭 `BILI_ASR_ENABLED` 时，才退回只用标题、简介、标签和热评概括。转写可能有错字，提示词里会标注，不会假装看到画面。想更快/更省显卡可把 `BILI_ASR_MAX_SECONDS` 调小或设 `BILI_ASR_DEVICE=cpu`。
+
+### 7.5 自主巡查（她主动上B站挑视频，在评论区 @ 主人）
+
+和 7.1 不同：不需要等谁发链接。她会自己按设置去 B站热门榜/排行榜刷一轮，读候选视频的字幕原文，挑出真正值得看的，然后用**她自己的 B站小号**在视频评论区发一条公开评论，开头 `@主人的B站账号`。**结果只出现在B站，不会另外发 QQ 消息。**
+
+一轮大概是这样：
+
+1. 从 B站热门榜（`popular`）或排行榜（`ranking`）取一批候选；
+2. 过滤掉最近已经看过、时长不合适、发布太久的视频；
+3. 对候选逐个抓标题、简介、标签、热评和**字幕节选**（字幕需要她的小号登录态；没有字幕的视频会被跳过，不会凭空编造）；
+4. 让模型读字幕原文，挑出最多 N 条值得看的，并按未名子的口吻写评论；
+5. 用她自己的 B站账号在评论区发一级评论，开头 `@主人`，并记录去重与结果。
+
+#### 首次设置（需要主人手动做一次）
+
+1. 准备**她自己的 B站小号**（不要用主人的常用号）。建议先绑定手机，并在网页上手动发一条评论，确认这个号能正常评论。
+2. 浏览器登录小号 → F12 → Application/存储 → Cookies → `https://www.bilibili.com`，复制这几个值：`SESSDATA`、`bili_jct`、`DedeUserID`（有 `buvid3` 也一起）。
+3. 填进 `.env`：
+
+```text
+BILI_WATCH_COOKIE=SESSDATA=...; bili_jct=...; DedeUserID=...; buvid3=...
+BILI_WATCH_OWNER_MID=主人的B站UID（数字）
+BILI_WATCH_OWNER_NAME=主人的B站昵称（必须和B站显示名完全一致，评论里 @ 的就是它）
+```
+
+4. 先预览：`BILI_WATCH_DRY_RUN=true`，重启机器人，然后发 `/bili watch run` 或 `/bili watch dry`。看预览出来的评论内容和 `qq_sessions/bili_watch_report.jsonl` 报告，确认没问题。
+5. 正式开启：把 `BILI_WATCH_DRY_RUN=false`，再设 `BILI_WATCH_ENABLED=true`，重启机器人；也可以重启后用 `/bili watch on` 开启。之后到运行时段她会自己跑。
+
+> ⚠️ Cookie 只放在本机 `.env`，不要提交、不要截图外传；它等同于小号的登录凭证。登录态过期时 `/bili watch status` 会提示，需要重新复制一次。
+
+#### 管理命令（主人专用，群聊或私聊都可以）
+
+```text
+/bili watch
+/bili watch status
+/bili watch on
+/bili watch off
+/bili watch run     # 现在跑一轮（真实发评论）
+/bili watch dry     # 现在跑一轮，只预览、不评论
+/bili watch reset   # 清空“看过/评论过”的记录，方便重新测试
+```
+
+#### 相关配置
+
+```text
+BILI_WATCH_ENABLED=false
+BILI_WATCH_DRY_RUN=false
+BILI_WATCH_COOKIE=
+BILI_WATCH_OWNER_MID=
+BILI_WATCH_OWNER_NAME=
+BILI_WATCH_SOURCE=popular        # popular / ranking
+BILI_WATCH_MAX_PER_ROUND=1       # 每轮最多评论几条
+BILI_WATCH_DAILY_MAX=1           # 每天最多评论几条
+BILI_WATCH_ALLOWED_HOURS=18-23   # 允许运行的本地时段，留空=全天
+BILI_WATCH_MIN_GAP=21600         # 两轮之间至少间隔多少秒
+BILI_WATCH_CHECK_INTERVAL=1800   # 后台检查间隔
+BILI_WATCH_MAX_AGE_HOURS=72      # 只看最近几小时发布的
+BILI_WATCH_MIN_DURATION=60
+BILI_WATCH_MAX_DURATION=1800
+BILI_WATCH_MAX_CHARS=220
+BILI_WATCH_MAX_SUBTITLES=5       # 每轮最多读几条字幕（影响模型成本）
+BILI_WATCH_POOL_SIZE=20
+```
+
+#### 安全与失败处理
+
+- **B站没有给第三方 bot 的开放写接口**，这里用的是网页端接口。自动评论可能被B站风控、限流、删除评论，严重时封号；B站用户协议也不允许自动化访问。请务必使用**小号 + 低频 + 内容克制**，不要一天发很多条、不 @ 陌生人、不刷屏。
+- 评论区会公开显示这条评论和 `@主人` 的标记；不要把隐私、聊天记录或机器路径写进评论。
+- 登录态过期、需要评论验证码、被风控、评论区关闭等情况：她**不会发言**，只在日志/报告里记录原因，不会反复重试刷屏。`/bili watch status` 可以看到最近一次错误。
+- 同一视频只评论一次、每天有硬上限；想重测先 `/bili watch reset`，注意不要因此反复打扰同一个视频。
+
+## 8. 语音回复
 
 语音是自然语言工具请求，使用前需要先启动 TTS 服务：
 
@@ -342,9 +570,9 @@ start_tts.bat
 
 语音生成依赖 `.env` 中的参考音频和提示文本配置。生成成功后，她会通过 QQ `record` 消息发送本地 WAV 文件。
 
-## 8. 跑团命令与自然语言操作
+## 9. 跑团命令与自然语言操作
 
-### 8.1 开团
+### 9.1 开团
 
 当前没有固定的 `/startgame` 命令。请直接用自然语言并确保直接触发她：
 
@@ -355,7 +583,7 @@ start_tts.bat
 
 她会在内部调用团务工具创建当前群的跑团会话。内部工具名如 `trpg_game_session action=start` 是模型调用格式，不是建议群友直接发送的斜杠命令。
 
-### 8.2 固定跑团管理命令
+### 9.2 固定跑团管理命令
 
 | 命令 | 权限 | 作用 |
 |---|---|---|
@@ -367,7 +595,7 @@ start_tts.bat
 
 `/endgame` 会把团务状态设为结束，但不会自动删除已有角色卡文件。
 
-### 8.3 角色卡与检定
+### 9.3 角色卡与检定
 
 以下都使用自然语言：
 
@@ -391,7 +619,7 @@ start_tts.bat
 - 设置场景、添加 NPC、更新 NPC、结束战斗；
 - 生成随机遭遇、战利品、NPC、名字和疯狂症状。
 
-### 8.4 玩家行动
+### 9.4 玩家行动
 
 跑团处于进行状态时，下面这类内容会被识别成玩家行动并要求她主持推进：
 
@@ -405,7 +633,7 @@ start_tts.bat
 
 普通叙事或闲聊如果没有明确行动含义，仍可能按群聊注意力逻辑处理。
 
-## 9. 娱乐与实用自然语言指令
+## 10. 娱乐与实用自然语言指令
 
 这些不是固定斜杠命令，建议通过 `@她` 或触发前缀发送。
 
@@ -425,57 +653,494 @@ start_tts.bat
 
 QQ 模式下文件操作被限制在 `QQ_WORKSPACE_DIR`，默认是 `qq_workspace/`，不能访问整个电脑，也不能执行 Shell 命令。
 
-## 10. 私聊命令
+联网搜索默认优先走 DeepSeek 官方 Search / Fetch API（与模型共用 `DEEPSEEK_API_KEY`；每 1000 次成功请求 5 元，失败/无结果/超时不计费），失败时自动回退到免费后端（Bing HTML 等）。搜索结果会带发布时间、权威度和 600～800 字长摘要，方便判断时效与可信度；`web_fetch` 也优先用 DeepSeek Fetch 返回 Markdown 正文。`.env` 可调：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `SEARCH_API_TYPE` | auto | auto / deepseek / bing_html / bing / brave / searxng / duckduckgo |
+| `WEB_FETCH_ENGINE` | auto | auto（DeepSeek Fetch 优先，失败回退本地）/ deepseek / local |
+| `DEEPSEEK_SEARCH_API_KEY` | 空 | 留空则复用 `DEEPSEEK_API_KEY` |
+| `DEEPSEEK_SEARCH_BASE_URL` | `https://api.deepseek.com` | Search / Fetch 接口地址 |
+
+## 11. 私聊命令
 
 | 命令 | 权限 | 作用 |
 |---|---|---|
 | `/reset` | 当前私聊用户 | 重置自己的私聊 Agent 上下文 |
 | `/status` | 当前私聊用户 | 查看自己的消息数、估算 token 和空闲时间 |
 | `/vision`、`/vision status` | 当前私聊用户 | 查看图片识别服务状态 |
+| `/日记 ...` | 查看所有人；增删改仅主人 | 按现实日期记录重大事项，用法见第 12 节 |
+| `/bili ...` | 仅主人 | 管理B站链接自动总结，用法见第 7 节 |
+| `/bili watch ...` | 仅主人 | 管理B站自主巡查（主动挑视频、评论区 @ 主人），用法见第 7.5 节 |
 
 私聊中直接发送图片或回复图片即可触发识别，不要求额外 `@`。私聊会话按 QQ 号隔离。
 
+私聊里发 B站链接也会被自动总结（可用 `BILI_DIGEST_PRIVATE_ENABLED=false` 单独关闭），此时她直接回一条总结或感想，不会再补一条普通回复。
+
 世界书的永久规则和已配置的全局世界书仍可能参与私聊检索，但 `/world ...` 管理命令只在群聊入口处理。
 
-## 11. 启动脚本
+## 12. 日记（按现实日期记录重大事项）
+
+她把对话里出现的重大事项按**现实日期**记进日记。日期取本地系统时钟（`YYYY-MM-DD`），不是"认识第几天"，所以跨月跨年、补记、周年回看都成立。
+
+### 12.1 什么时候会自动记
+
+- 每收到一条人类消息（群聊或私聊），用规则扫一遍重大事项：考试/面试/体检/住院/手术、分手/复合/表白、入职/离职/被裁、搬家/买房、生日/纪念日/周年、去世、旅行出差、获奖、中奖欠债等。
+- 只有显著度过阈值的才入日记（`QQ_DIARY_SIGNIFICANCE_THRESHOLD`，默认 0.45），普通闲聊、表情、吐槽不会写进去。
+- **只抽取进来的消息**。她自己生成的回复不参与抽取，避免把幻觉写进日记。
+- 静默记录，不会在对话里额外插一句"我记下了"。
+- 同一人同一天重复出现同一件事只记一条。
+
+### 12.2 命令
+
+| 命令 | 权限 | 作用 |
+|---|---|---|
+| `/日记` | 所有人 | 看今天记下的内容 |
+| `/日记 最近 [天数]` | 所有人 | 最近 N 天（默认 7 天） |
+| `/日记 日期 2026-09-13` | 所有人 | 看指定日期 |
+| `/日记 搜索 关键词` | 所有人 | 全文搜索 |
+| `/日记 统计` | 所有人 | 总条数、覆盖天数、分类分布 |
+| `/日记 添加 [YYYY-MM-DD] 内容` | 仅主人 | 手动补记一条（默认置顶） |
+| `/日记 加星 编号` | 仅主人 | 置顶指定条目，置顶项不会被自动清理 |
+| `/日记 删除 编号` | 仅主人 | 删除指定条目 |
+| `/日记 导出` | 仅主人 | 导出 JSON 到 `qq_sessions/diary_exports/` |
+
+条目末尾的 8 位十六进制就是编号，`加星` / `删除` 支持只写前几位。
+
+### 12.3 她怎么用这些日记
+
+每轮对话都会把日记上下文注入提示词，包含现实日期与星期、最近几天的记录、以及**往年今天**的记录（可以自然提起"去年今天…"）。同时明确告诉她：日记只用来让回应更连贯，不要逐条复述。
+
+### 12.4 隐私边界
+
+因为所有人都记，所以每条日记带来源与可见级别：
+
+| 来源 | privacy | 是否进入群聊上下文 |
+|---|---|---|
+| 主人在任何场合说的事 | `relationship` | 是 |
+| 群友在群聊里说的事 | `private` | **否** |
+| 群友在私聊里倾诉的事 | `relationship` | 只在与该用户的私聊里出现 |
+
+群聊提示词按 `include_private=False` 渲染，私聊内容不会被带进任何群。
+
+### 12.5 配置
+
+```text
+QQ_DIARY_ENABLED=true                    # 总开关
+QQ_DIARY_DB=./qq_sessions/diary.db       # SQLite 存储
+QQ_DIARY_SIGNIFICANCE_THRESHOLD=0.45     # 显著度阈值，调高更严格
+QQ_DIARY_MAX_ENTRIES=4000                # 上限，超出后按显著度清理非置顶项
+QQ_DIARY_RETENTION_DAYS=0                # 0 = 永久保留
+QQ_DIARY_CONTEXT_DAYS=3                  # 注入提示词时回看几天
+QQ_DIARY_CONTEXT_CHARS=700               # 上下文上限
+QQ_DIARY_ANNIVERSARY_DAYS=365            # 周年回看窗口
+QQ_DIARY_EXPORT_DIR=./qq_sessions/diary_exports
+```
+
+## 13. 一键控制台与启动脚本
+
+### 13.1 一键控制台（推荐入口）
+
+**双击项目根目录的 `未名子控制台.lnk` 即可**（图标用的是桌宠立绘）。也可以：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File unnameko_console.ps1          # 交互式
+powershell -ExecutionPolicy Bypass -File unnameko_console.ps1 -Status  # 只看状态
+```
+
+根目录有两个快捷方式，区别只在启动路径：
+
+| 快捷方式 | 说明 |
+|---|---|
+| `未名子控制台.lnk` | 走 `start_console.bat`，中文与框线在真实控制台里渲染最稳，**推荐** |
+| `未名子控制台(直接).lnk` | 直接调 `powershell.exe`，少一层 cmd，退出更干脆 |
+
+两个都可以拖到任务栏或开始菜单固定。快捷方式、图标与入口脚本如果被删了，可以重建：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\make_shortcut.ps1           # 重建快捷方式
+powershell -ExecutionPolicy Bypass -File tools\make_shortcut.ps1 -Desktop  # 顺便复制到桌面
+powershell -ExecutionPolicy Bypass -File tools\make_icon.ps1               # 只重建图标
+```
+
+图标由 `desktop_agent\Unnameko.Desktop\Assets\unnameko.png` 生成多尺寸 `unnameko.ico`
+（256/128/64/48/32/16，PNG 压缩帧）；换了立绘重跑一次 `make_icon.ps1` 即可。
+
+### 启动链路本身做了几件事（踩过坑才加的）
+
+启动脚本不只是"cd 过去再调 powershell"，每一件都对应一个真实故障：
+
+| 机制 | 为什么 |
+|---|---|
+| `_ps_launcher.cmd` 统一选引擎 | **优先 PowerShell 7（`pwsh.exe`），没有才退回 5.1**。7 是并存安装、不会替换系统自带的 5.1，所以"用 7"只能是"有 7 时用 7"。7 上 UTF-8 是默认行为，下面那堆 BOM 坑在 7 上直接不存在 |
+| `tools\Ensure-Utf8Bom.ps1` 先跑一遍 | 控制台、检测脚本、NapCat 探针里都有中文，而 **Windows PowerShell 5.1 会把没有 BOM 的 `.ps1` 当作 ANSI 读**：轻则满屏乱码，重则直接解析失败、控制台起不来。这个脚本在启动时静默补回 BOM，已实测抓到过多个丢失 BOM 的文件；在 7 上是无害的空操作 |
+| 控制台内设置 `[Console]::OutputEncoding/InputEncoding` | 只 `chcp 65001` 不够：快捷方式直接调 PowerShell（少一层 cmd）时没有那行 chcp，中文一样会乱 |
+| `if errorlevel 1` 真的能生效 | `powershell -File x.ps1` **只有在脚本自己 `exit N` 时才把退出码传出来**（脚本里写 `exit 7` 也会变成 0）。控制台现在统一走 `Exit-Console`（各种模式都 `exit`），所以启动失败时启动脚本的"看 -Status 提示"分支才会出现 |
+| 传路径一律用 `"%~dp0"` 去掉末尾反斜杠 | **别用 `"%~dp0."`**：引号里的 `\.` 会让 cmd 报 `\. was unexpected at this time` 并让整个批处理静默挂掉（退出码 255）。这个坑在 `start_console.bat` / `show_qqbot_status.bat` 上都实际发生过 |
+| 批处理一律 CRLF 行尾 | 用编辑器/工具生成 `.bat` 时容易写成 LF；cmd 解析这类文件时行为不稳（同一个脚本时好时坏） |
+
+启动横幅会打印当前引擎（`引擎: PowerShell 5.1.26100.9444 (Desktop)`），`console.log` 里也留档，所以"现在到底跑的是 5.1 还是 7"一眼可见。
+
+**想装 PowerShell 7**（可选，装了自动生效）：
+
+```powershell
+winget install --id Microsoft.PowerShell --source winget    # 官方推荐
+# 或者从 https://github.com/PowerShell/PowerShell/releases 下 MSI，安装时勾选 Add to PATH
+```
+
+装完不用改任何配置：`_ps_launcher.cmd` 会自己发现 `pwsh.exe`。想确认是否生效，重开控制台看启动横幅那行"引擎"。
+
+另外入口脚本 `unnameko.ps1`（CLI）也做了同样的编码 + BOM 处理，直接双击/直接跑都不会乱码。
+
+### 操作手感
+
+- **单键即生效，不用回车**：在真实控制台里用 `[Console]::ReadKey` 读一个键，按下就执行，并把按键回显出来（`请选择操作: s`）。输入被重定向（脚本/管道里跑）时自动退回 `Read-Host`，且**只取第一个字符**——避免粘贴或连按导致一次跑出好几个动作。
+- **重复开窗口会被提醒**：控制台用命名互斥体做单实例守门。已经有控制台在跑时，新窗口会说明"两个窗口都能操作，但按键进的是你正在看的那个"，按任意键继续开、按 `q` 退出这个新窗口。
+- **启动时会打印一行上下文**（并在 `console.log` 里留档）：`NapCat: profile=... launcher=... 端口=... 管理员=...`。以后"面板显示不对"时，先看这一行就能知道它在看哪套 NapCat。
+- 启动自检若发现问题（例如 profile 里写的启动器不存在），会在面板上方黄字列出，并以**退出码 1** 结束——启动脚本据此提示你跑 `-Status`。
+
+界面刻意做得朴素：**首次进入显示一次完整面板**，之后每次回到提示符只打印**两行状态摘要**，
+操作结果按顺序追加在下面、**永不清屏**——这样启动/停止的反馈不会被重绘冲掉。想重看完整面板按 `h`；
+`c` 是手动清屏加重画。
+
+**启动画面是"左简笔画 + 右状态"**：左边是手绘线条版的**猫头**（`tools\console_art.txt`，纯线条、没有灰度噪点），
+右边是 QQBot / 桌宠 / 可选服务的状态。窄窗口（<100 列）或字符画文件缺失时会自动退回上下堆叠布局：
+
+```
+      /\             /\      【QQBot】正常运行中（已登录，消息可以用）
+     /  \___________/  \     守护进程 : 运行中  (PID 21024)
+    /                   \    机器人   : 运行中 PID 37412
+   |   ●           ●   |     NapCat 3001: 监听中
+   |         ^         |     启动方式 : bootmain（napcat.bat + 便携 QQ…）
+   |    \___    ___/   |     QQ 账号  : 在线（QQ 3876695839）
+    \                   /    ······
+     \_________________/     桌宠核心 : 运行中
+                             桌宠窗口 : 已打开
+                             TTS 9880 : 未运行
+```
+
+- **想改样子就直接编辑 `tools\console_art.txt`**：以 `#` 开头的是注释行，控制台会自动跳过。
+  （眼睛用的是宽字符 `●`，在等宽字体里占两格。当前对齐：左右边框 `|` 在第 1/21 列、眼睛 5/17、
+  鼻子 `^` 在第 11 列——改的时候保持这个对称，否则脸会歪。）
+- 只想看这张启动画面：`powershell -ExecutionPolicy Bypass -File unnameko_console.ps1 -Hero`。
+- 如果想要"照片感"的灰度版（从立绘渲染），别用默认输出名，生成到另一个文件再用 `-Prefer` 指过去：
+
+```powershell
+# 灰度版（立绘 → 灰度 → 字符），会覆盖同名文件，所以换个名字
+powershell -ExecutionPolicy Bypass -File tools\make_console_art.ps1 -Name happy -Width 48 -Contrast 160 `
+    -OutFile tools\console_art_shaded.txt
+# 已备好：tools\console_art_shaded.txt（neutral 灰度版）、tools\console_art_wide.txt、tools\console_art_halfblock.txt
+```
+
+- 控制台**不实时画图**：`System.Drawing` 每次要一两秒，所以字符画是预生成文本，启动时只读文件。
+- 生成器会自动裁掉立绘的大片空白边，再做灰度映射；`-Contrast` 控制黑白点（默认 140，越大墨越重），
+  `-Style HalfBlock` 走真彩色半方块（细节更多，但依赖字体有 U+2580 字形）。
+
+```
+  [QQBot] 正常运行中（已登录，消息可以用）
+          机器人:运行中 PID 37412  守护:运行中  3001:监听中  账号:在线
+  [桌宠]  核心:运行中  窗口:已打开
+```
+
+**第一行是"结论"，不是字段罗列**。之前的 `守护:运行中 机器人:未运行` 要你自己把四个字段拼起来
+判断，看不出"到底能不能收消息"。现在结论只有几种，一眼就能分辨：
+
+| 结论 | 含义 | 下一步 |
+|---|---|---|
+| `正常运行中（已登录，消息可以用）` | 机器人进程在、NapCat 在监听、账号在线 | 不用管 |
+| `正在启动（守护已就绪，机器人进程还没起来）` | 守护起来了，NapCat/机器人在路上 | 等，或按 `f` 看进度 |
+| `机器人运行中，但 QQ 账号未登录（按 v 扫码）` | 进程都在，账号掉线——**这种假健康最坑** | 按 `v` 扫码，或按 `r` 免扫码重登 |
+| `机器人进程在跑，但账号状态问不到（NapCat 没回话）` | 通信断了，消息大概率进不来 | 按 `l` 看日志 / `r` 重启 |
+| `机器人进程在跑，但 NapCat 未监听` | 机器人连不上 NapCat | 看 `napcat_launcher.out.log` |
+| `未运行` | 整条链路都没起来 | 按 `s` |
+
+控制台把 QQBot 和桌宠两条链路放在一起管，并且**只调用已有入口脚本**，不另起一套启动逻辑，所以它显示的状态与那些脚本永远一致：
+
+| 按键 | 作用 |
+|---|---|
+| `s` / `S` / `r` | QQBot：启动守护 / 停止 / 重启（重启会带 `-q` 免扫码重登） |
+| `f` | **实时工作状态**：看她正在处理什么（按任意键返回菜单） |
+| `p` / `P` / `R` | 桌宠：启动（核心+窗口）/ 关闭（先让核心安全保存）/ 重启 |
+| `t` / `T` | TTS：启动 / 停止 |
+| `a` | 全部启动（QQBot + 桌宠） |
+| `h` / `l` / `c` / `q` | 重看完整面板 / 打开日志目录 / 清屏 / 退出 |
+| `v` | **显示登录二维码**：直接把二维码画在控制台里扫码 |
+
+登录不用再去翻文件夹。NapCat 只把二维码写进 `cache\qrcode.png` 并打印一个链接，控制台按 `v`
+会把它**直接渲染在终端里**：
+
+- **只在账号未登录时才自动弹出**，每次控制台会话最多自动弹一次；已登录时不打断你，想再看随时按 `v`。
+- 会先裁掉源图自带的白边再统一加静默区，让二维码居中、白边均匀——这两点都影响能否扫出来。
+- 下方附 NapCat 打印的**备用链接**。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\show_qr.ps1              # 默认纯 ASCII，最稳
+powershell -ExecutionPolicy Bypass -File tools\show_qr.ps1 -Open       # 用系统看图器打开原图
+powershell -ExecutionPolicy Bypass -File tools\show_qr.ps1 -Width 97 -Style Space
+```
+
+**三种渲染样式**，因为终端差异很大。默认选了最不可能被环境搞坏的那个：
+
+| 样式 | 原理 | 适用 |
+|---|---|---|
+| `Ascii`（默认） | 每个像素两个字符 `##` / `  `，**完全不用颜色和特殊字形** | 任何字体、任何颜色深度都能正常显示 |
+| `Space` | 每个像素一个格子，用空格 + 真彩色**背景色**画；空格在所有字体里都是恰好一格宽 | 支持真彩色的终端，更紧凑 |
+| `HalfBlock` | `▀` 承载上下两个像素（前景=上、背景=下），最紧凑 | **仅限该字形能正常显示的终端** |
+
+> **踩过的坑**：`HalfBlock` 用的 `▀`（U+2580）在 Consolas 等常见等宽字体里**没有字形**。
+> Windows 会从比例字体里链接一个过来，宽度对不上，整片网格错位，屏幕上显示成一堆 `?` 方块，
+> 二维码彻底无法扫描。所以它现在只是可选项，默认不用。**出现 `?` 就换 `-Style Ascii` 或 `-Open`。**
+
+这个二维码是 **41×41 模块**。宽度决定每个模块分到几个渲染像素（约 1.5 是下限，越高越稳）：
+`Ascii` 默认 73 宽 → 1.49 像素/模块；`Space`/`HalfBlock` 用 97 宽 → 1.98 像素/模块。
+扫不出来时优先调大 `-Width`，或干脆用 `-Open`。
+
+`-Open` 是最可靠的一条路：**不经过终端渲染**，直接交给系统图片查看器显示 PNG，字体、颜色、
+字符网格全都无关，手机一定扫得到。
+
+自动弹出的二维码用的是 Ascii 样式；CLI 下 `unnameko login -Open` 走图片查看器。
+
+按 `s` 启动时会**确认结果**，不会静默失败：
+
+- 先检查锁文件里的守护 PID 是否真的存在；发现是**过期锁**（进程已死但文件还在）就自动清理，
+  否则会出现"显示已在运行、实际什么也没发生"。
+- 通过 `start_qqbot_watchdog.bat` 启动（和双击同一个入口），并用 `cmd start` 脱离本控制台，
+  关闭控制台不会把守护一起带走。
+- **启动 NapCat 不需要离开控制台**：按 `s` 时守护会用 `tools\napcat_profiles.json` 里配置的启动方式
+  拉起 NapCat（默认 `bootmain` = `F:\bootmain\napcat.bat`，也就是本机验证可用的那条路；旧的
+  `F:\NapCat.Shell\launcher-user.bat` 保留为 `shell` profile）。这份 profiles 是**唯一**的路径定义，
+  控制台、守护、`qqbot_control` 都读它，不再各自写死。改启动方式只改这个 JSON。
+  - **QQ 单实例冲突会自动拦下来**：NapCat 是注入进 QQ 的，QQ 每个安装只能开一个实例。若检测到
+    目标 QQ 已在运行（此时注入必然是空操作、3001 不会监听），控制台会直接说明并问你要不要先结束
+    那些 QQ；答 `y` 才结束（守护带 `-KillConflictingQQ`），答别的就取消启动——**不会偷偷杀你的 QQ**。
+  - 启动后最多轮询 90 秒，依次报"等待 NapCat 监听 → 等待机器人进程 → 等待账号登录状态"，
+    超时会点名是 NapCat 没起来、还是机器人没起来、还是账号状态问不到，并给出对应的下一步。
+- **启动后先确认守护真的出现（最多 15 秒），然后**继续轮询到真正可用为止（最多 90 秒）：
+  依次报"等待 NapCat 监听 3001"→"等待守护拉起机器人进程"→"等待账号登录状态"，
+  就绪时打印 `✔ QQBot 已就绪`。超时会明确说卡在哪一环（NapCat 从没监听 / 机器人没起来 /
+  账号状态问不到），而不是丢下一句 `机器人:未运行` 让人自己猜。
+
+实际输出长这样（`s` 之后会连着打印，中途不清屏）：
+
+```text
+  » 正在启动 QQBot（守护会拉起 NapCat 与机器人）
+  NapCat 启动方式：bootmain（napcat.bat + 便携 QQ，本机验证可用的那条路）
+  已发出启动请求，正在确认...
+  守护已启动（PID 34740）。
+  等待 NapCat 监听 3001（bootmain…）；守护正在启动它，首次可能要快速登录或扫码...
+  NapCat 已监听，等待守护拉起机器人进程...
+  机器人进程已起来，等待账号登录状态...
+  ✔ QQBot 已就绪：运行中 PID 34742，账号 在线（QQ 3876695839），NapCat 3001 监听中。
+```
+
+若目标 QQ 已经在运行（注入必然是空操作），会在启动前先问，答别的键不会杀任何进程：
+
+```text
+  ⚠ 检测到 QQ 已在运行（PID 1234, 5678）：NapCat 要注入进 QQ，QQ 单实例会顶掉这次注入，
+     NapCat 多半起不来（3001 不会监听）。
+  先结束这些 QQ 再启动吗？输入 yes 继续，其它键取消
+```
+
+就算跳过了这一步，守护最多等 5 分钟也会在 `qqbot_watchdog.log` 里点名
+"QQ 已经在跑，注入是空操作"，而不是含糊地说"QQ 版本不匹配"。
+
+**停止有防误触守门**：刚启动过（10 秒内）再按 `S`，会先要求确认，不会把刚起来的服务直接拆掉：
+
+```text
+  刚刚才启动过（2 秒前）。确认要停止吗？输入 yes 继续，其它任意键取消。
+  已取消停止。
+```
+
+> 按键分发用 `switch -CaseSensitive`。PowerShell 的 `switch` **默认大小写不敏感**，早期版本里
+> 按一次 `s` 会同时命中 `"s"`（启动）与 `"S"`（停止）两个分支——表现就是"启动完立刻自己停掉，
+> 而且没等我按任何键"。加 `-CaseSensitive` 后大小写按键彻底分开。这个坑只在这一处踩到，
+> 项目里其它 `switch` 都是参数声明（`[switch]$Status` 之类），不受影响。
+
+`tools\logs\console.log` 会记录**每一次按键及其字符码**：
+
+```text
+choice='s' codes=[115]
+choice='S' codes=[83]
+```
+
+遇到"没按键却自己停了"这类怪事，这份记录能直接定位到底收到了什么输入。
+
+状态面板不只显示"进程在不在"，还显示它是否真的能用：
+
+- **QQ 账号在线状态**走 OneBot `get_status`，但**走 WebSocket（3001）而不是 HTTP（3000）**：
+  本项目 NapCat 实际只在 3001 提供 OneBot，HTTP 3000 没有在监听，早先的 HTTP 探测永远失败，
+  于是面板长期写着"未知（NapCat 未响应）"——**明明在线却看着像坏了**。探测逻辑集中在
+  `tools\napcat_probe.ps1`，控制台、守护 `qqbot_watchdog.ps1`、`qqbot_control.ps1 -Action check`
+  共用同一份，三处显示不可能互相矛盾。面板还会显示账号号（`在线（QQ 3876695839）`）。
+- **机器人进程**优先认守护写的 `qqbot.pid`；没有 pid 文件时，用"谁连着 3001"来判定，
+  并在括号里注明依据（`运行中 PID 37412（按 3001 连接判断）`），不假装和 pid 判定一样硬。
+- **NapCat 客户端数**大于 1 就是重复实例（见 16.4），面板会红字提示。
+- **桌宠**分两段显示：常驻核心与窗口各自的状态。核心先看命名管道 `\\.\pipe\unnameko-agent-v1`
+  在不在（最快也最确定），再退回 `Get-CimInstance`，最后才跑 `desktop_agent_core.py --status`
+  自报。受限环境下 `Get-CimInstance` 会被拒，所以会显示"未知"并提示按 `p` 启动，而不是含糊其辞。
+- 守护每 60 秒写一次 `tools\qqbot_health.txt` 心跳；面板会显示心跳有多新，但**账号状态永远以实时探测为准**，
+  只有实时探测问不到 NapCat 时才退回心跳（并明确标注"心跳 N 秒前"）。
+- 操作记录写到 `tools\logs\console.log`。
+
+退出控制台不会停掉后台服务，可以随时再打开接着看。
+
+### 13.2 命令行版本（unnameko CLI）
+
+如果不想进菜单、或者要把她接进脚本，用命令行版本——PowerShell 模块形式，子命令风格：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File unnameko.ps1           # 载入并得到提示符
+powershell -ExecutionPolicy Bypass -File unnameko.ps1 -Command "status"
+```
+
+想让它成为常驻命令（每个 PowerShell 窗口都能直接用），把下面这行加进 `$PROFILE`：
+
+```powershell
+Import-Module "F:\agent_unnameko\module\Unnameko\Unnameko.psd1"
+```
+
+| 子命令 | 作用 |
+|---|---|
+| `unnameko status` | 状态面板（守护/机器人/NapCat/账号/重复实例/桌宠/TTS） |
+| `unnameko start qqbot｜pet｜tts｜all` | 启动 |
+| `unnameko stop qqbot｜pet｜tts｜all` | 停止（含清理未托管的重复实例） |
+| `unnameko restart qqbot｜pet｜tts｜all` | 重启（qqbot 走 `restart-napcat`，带免扫码重登） |
+| `unnameko doctor` | 环境体检：入口文件、NapCat 运行时、QQ 版本匹配、待应用更新、OneBot 配置、快速登录账号、登录态、重复实例 |
+| `unnameko logs [-Follow] [-ErrorLog] [-Lines 40]` | 看/实时跟踪她的输出；`-Follow` 是 tail -f，`Ctrl+C` 退出 |
+| `unnameko login [-NoWait] [-Open] [-Style ...]` | 显示登录二维码并等扫码；`-Open` 用图片查看器打开（最可靠） |
+| `unnameko ui` | 进入按键菜单（13.1） |
+
+脚本里需要机器可读的状态用 `Get-UnnamekoState`：
+
+```powershell
+Get-UnnamekoState | Where-Object Target -eq 'qqbot' | Format-List
+(Get-UnnamekoState | Where-Object Target -eq 'qqbot').Account   # $true / $false / $null
+```
+
+`doctor` 实际输出示例：
+
+```text
+[OK]   项目入口文件齐全
+[OK]   NapCat 运行时文件齐全
+[OK]   QQ 已安装：9.9.26.44498-6a73892f
+[WARN] NapCat 包标注适配 9.9.22-40990，与本机不一致，登录后掉线多半是这个原因
+[OK]   OneBot WebSocket 已启用（端口 3001）
+[OK]   快速登录账号：3876695839（守护会用 -q 传入）
+```
+
+实现上，CLI 与菜单**共用同一套检测逻辑**（`tools\unnameko_detect.ps1`），所以两边显示的状态
+不可能不一致；动作则都委托给现有入口脚本，不另起一套启动方式。
+
+### 13.3 看她正在做什么
+
+后台运行不等于看不见。**机器人无论由谁启动，完整输出都写进 `qqbot.out.log`**，所以有两种看的方式：
+
+```text
+控制台里按 f                 实时面板，每 2 秒刷新，按任意键返回菜单
+双击 show_qqbot_status.bat   只要一份实时快照（等价于 -Live）
+```
+
+面板内容与 `qqbot.out.log` 完全一致（同一份文件），包含启动横幅、每条消息的处理开始与完成、
+发送结果、日记写入、风险拦截、世界书降级等全部输出；下方另附 `qqbot.err.log` 的尾部
+（向量模型加载、异常堆栈之类的 stderr）。面板顶部同时给出机器人 PID、QQ 账号在线状态，
+以及 **NapCat 客户端数**——这个数大于 1 就说明有重复实例在跑。
+
+面板会**按窗口大小自适应**：日志行超过窗口宽度会被截断（末尾显示 `…`），显示行数按窗口高度
+裁剪，并且是原地重绘而不是整屏重画，所以在小窗口里也不会刷屏滚动。想看被截断的完整内容，
+按 `l` 打开日志目录。
+
+刷新间隔可以调整：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File unnameko_console.ps1 -LiveIntervalSec 5
+```
+
+按 `l` 可以直接打开日志目录看历史。守护用隐藏窗口启动机器人只是不弹黑窗，不影响这些输出。
+
+注意：面板显示的是日志**尾部**，日志会随运行持续增长，所以早先的历史错误仍可能出现在面板里。
+想从零开始看，重启一次机器人即可（`r`）。
+
+### 13.4 单独启动的脚本
 
 所有脚本都位于项目根目录。
 
 | 脚本 | 作用 |
 |---|---|
+| `unnameko.ps1` | **命令行版本入口**：载入模块并给提示符，或 `-Command "status"` 执行一次（见 13.2） |
+| `module\Unnameko\` | PowerShell 模块（`unnameko` 命令、状态对象、doctor、login、logs） |
+| `tools\unnameko_detect.ps1` | CLI 与菜单共用的检测函数（端口/客户端/登录态/重复实例/桌宠/TTS） |
+| `tools\napcat_profiles.json` | **NapCat 启动方式定义**（默认 `bootmain`）：launcher / 工作目录 / config home / QQ.exe，控制台与守护都读它 |
+| `tools\napcat_profile.ps1` | 解析上面的 profile，并推出二维码路径、快速登录账号、目标 QQ 进程 |
+| `tools\napcat_probe.ps1` | OneBot WebSocket 探活：账号在线/已下线/问不到（三处显示共用同一份判断） |
+| `tools\set_napcat_login.ps1` | 交互式写入密码回退：密码不回显、不进入命令历史，只把 MD5 写进 `.env`（见 16.3） |
+| `tools\make_console_art.ps1` | 可选：把立绘转成灰度字符画（自动裁主体、灰度映射、可半方块真彩色），默认输出 `console_art_shaded.txt`，不会覆盖手绘素材 |
+| `tools\console_art*.txt` | 字符画素材：`console_art.txt` 是控制台用的手绘猫头，`_shaded` / `_wide` / `_halfblock` 是备选 |
+| `tools\Ensure-Utf8Bom.ps1` | 启动前给含中文的 `.ps1` 补回 UTF-8 BOM（PowerShell 5.1 会把无 BOM 当 ANSI 读） |
+| `未名子控制台.lnk` / `未名子控制台(直接).lnk` | **双击即用的控制台快捷方式**（见 13.1） |
+| `unnameko_console.ps1` | 控制台本体：`-Status` 状态、`-Live` 实时快照、`-Hero` 只看启动画面，交互式直接运行 |
+| `start_console.bat` | 控制台的批处理入口，供快捷方式调用 |
+| `show_qqbot_status.bat` | 双击看一份实时工作状态快照（等价 `-Live`） |
+| `unnameko.ico` | 控制台图标，由 `tools\make_icon.ps1` 生成 |
+| `tools\make_shortcut.ps1` | 重建快捷方式（`-Desktop` 顺便复制到桌面） |
+| `tools\make_icon.ps1` | 从桌宠立绘重新生成多尺寸图标 |
+| `tools\show_qr.ps1` | 把 NapCat 登录二维码渲染到控制台（`-Width` 调大小，`-Wait` 等扫码） |
 | `start_qqbot.bat` | 启动 QQBot 主程序；需要 NapCat 的 WebSocket 与 HTTP 服务已运行 |
-| `start_vision.bat` | 启动 Docker Desktop、PaddleOCR 和 Ollama，并检查/下载 `qwen3-vl:2b` |
+| `start_qqbot_watchdog.bat` | 后台启动守护进程：NapCat 或机器人退出后自动拉起，掉线不再静默 |
+| `qqbot_control.ps1` | 查看/停止守护与机器人：`-Action status｜check｜stop｜restart-napcat｜dedupe` |
+| `start_desktop_agent.bat` / `.ps1` | 桌宠：拉起常驻核心并打开窗口（幂等，重复执行不会起两份） |
+| `stop_desktop_agent.bat` | 桌宠：通知核心安全保存并停止 |
+| `start_vision.bat` | 已弃用：图片识别改为 DeepSeek 原生读图，不再需要本地 OCR/Ollama |
 | `start_tts.bat` | 启动 GPT-SoVITS API；首次加载模型可能较慢 |
-| `start_pet.bat` | 启动桌面宠物 |
 | `start_ui.bat` | 启动项目 UI |
 | `start_wechat.bat` | 启动独立的微信机器人入口 |
 
-推荐启动顺序：
+手动启动顺序：
 
 ```text
 1. 启动 NapCatQQ
-2. 双击 start_vision.bat（需要图片识别时）
-3. 如需世界书向量检索，执行 docker compose -f infra/qdrant/compose.yaml up -d
-4. 双击 start_tts.bat（需要语音时）
-5. 双击 start_qqbot.bat
+2. 世界书向量库（Qdrant）会自动加载：机器人启动时若 Docker Desktop 或容器没在跑，
+   会依次拉起 Docker Desktop、unnameko-qdrant 容器并等待就绪（默认超时 180 秒）。
+   想手动管理可执行 docker compose -f infra/qdrant/compose.yaml up -d，
+   或设置 WORLD_BOOK_QDRANT_AUTOSTART=false 关闭自启
+3. 双击 start_tts.bat（需要语音时）
+4. 双击 start_qqbot.bat
 ```
 
-如果只需要普通文字聊天，可以不启动视觉和 TTS 服务。Qdrant 离线时世界书会降级，Ollama/OCR 离线时图片理解不可用，但 QQBot 主体仍可启动。
+如果希望掉线后自动恢复，把第 1、4 步换成：
 
-## 12. 各类“重置”的区别
+```text
+1. 双击 start_qqbot_watchdog.bat    ← 守护进程，自动拉起 NapCat 与机器人
+2. powershell -ExecutionPolicy Bypass -File qqbot_control.ps1 -Action status
+```
 
-| 操作 | 对话历史 | 全局关系 | 当前情绪 | 风险计数 | 世界书绑定 | 跑团/角色卡 |
-|---|---:|---:|---:|---:|---:|---:|
-| 群聊 `/reset` | 清当前群 | 保留 | 保留 | 保留 | 保留 | 保留 |
-| 私聊 `/reset` | 清当前私聊 | 保留 | 保留 | 不适用 | 保留 | 不适用 |
-| `/clearall` | 清全部 Agent 会话 | 保留 | 保留 | 保留 | 保留 | 保留 |
-| `/socialreset QQ号` | 保留 | 清指定用户 | 保留 | 保留 | 保留 | 保留 |
-| `/mood reset` | 保留 | 保留 | 重置 | 保留 | 保留 | 保留 |
-| `/riskreset QQ号` | 保留 | 保留熟悉度，清警戒 | 保留 | 清当前群指定用户 | 保留 | 保留 |
-| `/world disable` | 保留 | 保留 | 保留 | 保留 | 停用绑定 | 保留 |
-| `/endgame` | 重置当前群 Agent 上下文 | 保留 | 保留 | 保留 | 保留 | 结束团务，角色卡保留 |
+守护进程每 30 秒检查一次：`F:\NapCat.Shell\launcher-user.bat` 是否在监听 3001 端口、
+`qq_bot.py` 进程是否存活，缺失就补起来，并在 `tools\qqbot_health.txt` 写心跳、
+在 `tools\logs\qqbot_watchdog.log` 写日志。机器人输出改为写入 `qqbot.out.log` /
+`qqbot.err.log`。停止：`qqbot_control.ps1 -Action stop -IncludeNapcat`。
 
-## 13. 常用流程速查
+桌宠**没有**被守护进程托管：它由 `start_desktop_agent.bat` 自己保证幂等（已在线就不重复拉起），
+`desktop_agent_core.py` 负责崩溃恢复与状态持久化。要一起看状态、一起启停就用一键控制台（13.1）。
+
+如果守护也拉不起来 NapCat，见第 16 节“QQ 掉线排查”。
+
+图片识别已改走 DeepSeek 多模态接口原生读图，只需配置好 `DEEPSEEK_API_KEY`，无需启动任何本地
+视觉服务。如果只需要普通文字聊天，可以不启动 TTS 服务；Qdrant 离线时世界书会降级。
+
+## 14. 各类“重置”的区别
+
+| 操作 | 对话历史 | 全局关系 | 当前情绪 | 风险计数 | 世界书绑定 | 跑团/角色卡 | 日记 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 群聊 `/reset` | 清当前群 | 保留 | 保留 | 保留 | 保留 | 保留 | 保留 |
+| 私聊 `/reset` | 清当前私聊 | 保留 | 保留 | 不适用 | 保留 | 不适用 | 保留 |
+| `/clearall` | 清全部 Agent 会话 | 保留 | 保留 | 保留 | 保留 | 保留 | 保留 |
+| `/socialreset QQ号` | 保留 | 清指定用户 | 保留 | 保留 | 保留 | 保留 | 保留 |
+| `/mood reset` | 保留 | 保留 | 重置 | 保留 | 保留 | 保留 | 保留 |
+| `/riskreset QQ号` | 保留 | 保留熟悉度，清警戒 | 保留 | 清当前群指定用户 | 保留 | 保留 | 保留 |
+| `/world disable` | 保留 | 保留 | 保留 | 保留 | 停用绑定 | 保留 | 保留 |
+| `/endgame` | 重置当前群 Agent 上下文 | 保留 | 保留 | 保留 | 保留 | 结束团务，角色卡保留 | 保留 |
+| `/日记 删除 编号` | 保留 | 保留 | 保留 | 保留 | 保留 | 保留 | 只删该条 |
+
+## 15. 常用流程速查
 
 ### 导入并启用日常世界书
 
@@ -513,3 +1178,245 @@ QQ 模式下文件操作被限制在 `QQ_WORKSPACE_DIR`，默认是 `qq_workspac
 ```text
 /riskunblock QQ号
 ```
+
+## 16. QQ 掉线排查
+
+症状：QQ 账号状态变成“下线”，之后机器人完全不回应，也没有任何报错。
+
+先跑一次环境体检，它会告诉你到底缺什么、以及**要不要**动 NapCat：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File qqbot_control.ps1 -Action check
+```
+
+### 16.1 关于 NapCatInstaller 报 “HTTP状态码: 404 / 下载QQ失败”
+
+这个报错**通常不需要处理**。安装器里写死的 QQ 下载直链是
+`https://dldir1.qq.com/qqfile/qq/QQNT/be71d851/QQ9.9.26.44498_x64.exe`，
+而腾讯会随版本更替下线旧路径，所以这条链接迟早会 404（NapCat 官方也为此改过安装器里的地址）。
+
+判断标准只有一条：**本机 QQ 与 NapCat 是否已经可用**。用 `-Action check` 看：
+
+- 若输出 `[OK] NapCat runtime files present` + `[OK] QQ found: ...` + `[OK] OneBot websocket server enabled`，
+  说明环境完好，**不要重跑安装器**，直接启动守护即可，重装反而会覆盖掉现有可用配置。
+- 只有真的缺 QQ 本体时，才去腾讯官网下载安装包（不要用安装器里那条旧直链），装完再让安装器重新识别。
+
+### 16.2 QQ 版本与 NapCat 包适配
+
+`F:\NapCat.Shell\qqnt.json` 里的 `version` / `verHash` 是打包快照，例如本机这份是
+`9.9.22-40990 / 2c9d3f6c`，而实际安装的 QQ 是 `9.9.26.44498-6a73892f`。运行时 NapCat 并不是
+拿这个快照去注入，而是读真实安装版本：
+
+- `versions\config.json` 的 `curVersion`（`grep` `QQVersionConfig` / `curVersion` 可见）
+- 回退到 `versions\<版本>\resources\app\package.json` 的 `buildVersion`
+
+也就是说 **NapCat 会按本机真实版本走**，`qqnt.json` 只是包标识。所以适配的正确做法是
+**让 NapCat 包对齐本机 QQ 版本**，而不是反过来重装 QQ：
+
+1. 先确认本机 QQ 版本（`-Action check` 会打印，本机为 `9.9.26.44498-6a73892f`）；
+2. 去 NapCat 发布页取**适配该版本**的 `NapCat.Shell.zip`，解压覆盖 `F:\NapCat.Shell`，
+   **保留 `config` 目录**（OneBot 端口、自动登录账号都在里面，别被覆盖）；
+3. 覆盖后跑 `-Action check` 复核，再用 `start_qqbot_watchdog.bat` 启动。
+
+注意 QQ 侧两件事：
+
+- `C:\Program Files\Tencent\QQNT\versions\` 下若出现 `*-*.zip` 增量补丁，说明 QQ 正在准备自更新
+  （本机是 `9.9.26-44498-9.9.33-52230.zip`，即准备升到 9.9.33）。一旦应用，QQ 版本又变了，
+  当前 NapCat 包可能再次失配 —— 建议**先关掉 QQ 自动更新**，等确认有对应新版 NapCat 再让它升。
+- 降级 QQ 不是好选择：旧版本安装包在腾讯 CDN 上会被下线（`dldir1.qq.com/qqfile/qq/QQNT/be71d851/`
+  这条直链现在就是 404），重装旧版反而更麻烦。
+
+### 16.3 免扫码登录、密码回退与掉线自动重登
+
+NapCat 的启动脚本支持 `-q <QQ号>` 参数做快速登录，`launcher-win10-user.bat` 里就写着：
+
+```bat
+REM Optional: -q <QQ_NUMBER> for quick login, omit for QR code login
+```
+
+`napcat.mjs` 的登录入口也据此分叉：收到 `-q` 就调 `quickLoginWithUin()` 走免扫码登录，
+收不到就只渲染二维码等人扫。**不传 `-q`，掉线后永远只能等你手动扫码**——这就是“账号变下线
+然后一直没反应”的直接原因。
+
+守护进程现在默认这样拉起 NapCat：
+
+```text
+napcat.bat -q 3876695839
+```
+
+账号来源按顺序取：`-QuickLoginAccount` 参数 → `config\webui.json` 的 `autoLoginAccount`
+→ `config\napcat_<QQ号>.json` 的唯一账号。临时关掉：`-NoQuickLogin`。
+
+**掉线后守护会自动恢复**（2026-10-20 起，`qqbot_watchdog.ps1`）：
+
+1. 确认账号离线、且 NapCat 登录服务还能连上时，等 `-ReloginAfterSec`（默认 90 秒）后先尝试一次
+   免扫码快速登录（走 WebUI 的登录接口，不需要你操作）。
+2. 快速登录失败，下一轮会调用 NapCat 自带的“重启登录会话”接口（等价于控制台按 `r`）重建会话，
+   然后交替重试；间隔从 5 分钟起逐次加倍，最多 15 分钟，账号恢复即清零。
+3. 如果配置了密码回退，每次快速登录失败后会紧接着用密码再试一次。密码登录若遇到
+   “验证码 / 新设备验证”，会自动暂停 30 分钟并把提示写进日志，这时请打开 NapCat WebUI
+   （<http://127.0.0.1:6099>）完成验证。
+4. 如果快速登录凭证本身已失效（日志里会写 `你的用户身份已失效` 或 `登录凭证…重新登录`），
+   而你又没配密码回退，自动重登会暂停 30 分钟并提示“扫一次码刷新凭证”，不会无意义地反复重启。
+5. 想退回旧的“只报警 + 弹扫码窗口”行为：守护加 `-NoAutoRelogin`。
+
+快速登录依赖本机保存的登录记录（`getLoginList().LocalLoginInfoList` 里 `isQuickLogin` 的条目）。
+如果那条记录不存在或失效，就用密码做第二层兜底（建议只保存 MD5，不要保存明文）。
+最省事的方式是运行仓库里的辅助脚本（密码输入不回显、不进入命令历史，只把 MD5 写进 `.env`）：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\set_napcat_login.ps1
+# 先看看会写什么、不落盘：
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools\set_napcat_login.ps1 -DryRun
+```
+
+它会把 `.env` 里旧的 `NAPCAT_QUICK_*` 行替换成新的账号 + MD5（明文密码行会被删除）。
+运行中的守护发现 `.env` 变化后会立刻重新尝试密码登录，不需要重启守护。
+
+也可以手动生成 32 位 MD5 再写进 `.env`（本机文件，已被 `.gitignore` 忽略）：
+
+```powershell
+# 生成 32 位 MD5；命令只在内存里算，不会写文件
+pwsh -NoProfile -Command "[BitConverter]::ToString([Security.Cryptography.MD5]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('你的QQ密码'))).Replace('-','').ToLower()"
+```
+
+```text
+NAPCAT_QUICK_ACCOUNT=            # 可留空，守护会从 profile 推出 3876695839
+NAPCAT_QUICK_PASSWORD_MD5=<32位MD5>
+# 也可以直接写 NAPCAT_QUICK_PASSWORD=明文；脚本只在内存里换算成 MD5，
+# 但明文会留在这个本机文件里，不推荐。
+```
+
+`-Action check` 的「密码回退」一行会显示当前是否配置成功。密码登录同样受腾讯风控影响：
+常见结果是“需要验证码”（在 WebUI 里拖滑块）或“新设备需要扫码验证”，**不能保证 100% 免扫码**，
+它只是快速登录失效时的第二次机会。密码也不能阻止掉线本身（被踢、凭证过期、QQ 更新都可能掉），
+只是让掉线后不需要人守着扫码。
+
+账号掉线后的恢复命令（会自动带上 `-q` 重拉 NapCat 并重启守护）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File qqbot_control.ps1 -Action restart-napcat
+```
+
+如果快速登录凭证已经失效，`restart-napcat` 之后仍然会停在扫码；扫一次码后凭证会重新生效，
+之后掉线又能自动快速登录。
+
+### 16.4 一次回两次话（重复实例）
+
+现象：她同一条消息回两遍，两个进程都在跑。
+
+原因：守护只按 `qqbot.pid` 里记的那个 PID 判断机器人存活。**手动用 `start_qqbot.bat`
+在控制台启动的那份，守护不认识**，于是它又起了一份；两份都连着 NapCat 的 3001，
+每条消息被处理两次。日志里会伴随这些痕迹：
+
+```text
+PermissionError: [WinError 32] 另一个程序正在使用此文件 ... 'social_state.json.tmp' -> 'social_state.json'
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。: 'proactive_dm.json.tmp' -> 'proactive_dm.json'
+```
+
+一个消息要分清"进程"和"实例"：Windows 上跑 venv 的 `python.exe` 会**留下两个进程**
+（venv 壳 + 真正跑代码的基础解释器），所以 4 个 python 进程可能只是 2 个实例。
+最可靠的判据是**谁连着 NapCat 的 socket**——只有持有连接的那个才真的在收发消息。
+
+检查与清理：
+
+```powershell
+# 状态里会直接报出来
+powershell -ExecutionPolicy Bypass -File qqbot_control.ps1 -Action status
+#   DUPLICATE    : 2 clients connected to NapCat (32076,22516) - she will reply twice!
+#                  fix with: -Action dedupe
+
+# 清理多余实例（保留守护托管的那份）
+powershell -ExecutionPolicy Bypass -File qqbot_control.ps1 -Action dedupe
+```
+
+守护自己也修好了：它启动机器人前会先清理"非托管实例"，运行中每 30 秒复查一次，
+发现重复会在 `qqbot_watchdog.log` 里警告并停掉多余的那份。想只报警不动手，用 `-SkipStrayCleanup`。
+
+改完守护代码后要**重启守护**才会生效（`start_qqbot_watchdog.bat` 或控制台按 `s` 前先按 `S`）。
+注意：`-Action dedupe` 只清理多余实例，不会顺带重启守护。
+
+**根本避免办法**：只用一种方式启动机器人——要么一直用 `start_qqbot_watchdog.bat`
+（或控制台按 `s`），要么一直手动 `start_qqbot.bat`，不要混用。
+
+### 16.5 守护到底管什么、不管什么
+
+守护每 30 秒（`-IntervalSec`）跑一轮检查，**只管 QQBot 这一条链路**：
+
+| # | 检查项 | 判据 | 发现问题时 |
+|---|---|---|---|
+| 1 | NapCat 是否在监听 3001 | 端口占用 | 拉起 `launcher-user.bat -q <账号>`；连续 3 次拉起后仍无端口且超过 450 秒，明确报"多半是 QQ 版本不匹配" |
+| 2 | `qq_bot.py` 是否存活 | `tools\logs\qqbot.pid` | 用 `.venv` 的 python 重新拉起，输出重定向到 `qqbot.out.log` / `qqbot.err.log` |
+| 3 | **QQ 账号是否真在线** | OneBot `get_status`（**WebSocket 3001**，见 13.1） | 报 `QQ account is OFFLINE while NapCat keeps listening`——即"端口在监听却收不到消息"的假在线；问不到 NapCat 时也**不再**当作在线，而是明确报"account state could not be read"。确认离线后自动尝试免扫码登录 / 重建登录会话（见 16.3） |
+| 4 | 守护自己有没有重复 | 锁文件里的 PID 是否真的存在 | 过期锁文件自动清理；已在运行的第二个守护自行退出（单实例保护） |
+| 5 | **机器人有没有重复实例** | 谁连着 NapCat 的 socket | 默认停掉多余的（见 16.4）；`-SkipStrayCleanup` 可改成只报警 |
+| 6 | 心跳 | 每分钟写 `tools\qqbot_health.txt` | 供外部判断守护本身还活着；`account_online` 由 WebSocket 探测填写（`True`/`False`/空=问不到）；`auto_relogin_attempts` 是当前这轮掉线已自动重登的次数 |
+
+**不覆盖的部分**（不要误以为它在管）：
+
+- **桌宠与 TTS**：完全不检查。桌宠靠 `start_desktop_agent.ps1` 自身的幂等性，加上
+  `desktop_agent_core.py` 的崩溃恢复与状态持久化，设计上没交给这个守护。
+- **NapCat / QQ 进程本身**：只看端口，不看进程。QQ 崩了但端口尚未释放的短暂窗口会漏过，
+  下一轮才发现。
+- **消息流是否真的在动**：这是目前的实质盲区。第 3 项走的是 **WebSocket `get_status`**：
+  若账号也报在线，但**推送消息的那一路已半死**（或机器人自身卡住），
+  则 1/2/3 全部通过，日志一路 `OK: ... account online`，而群里发消息她毫无反应。
+  这种情况守护不会发现，需要手动 `unnameko restart qqbot` 或控制台按 `r`。
+  （注意区分：16.5 表格里那条"账号已下线"是**已被覆盖**的，因为 `get_status` 能读到；
+  这里说的是连接假死，读不到。）
+
+自动重登相关参数（都可选）：
+
+```text
+-ReloginAfterSec 90      确认离线多久后才开始自动重登
+-ReloginIntervalSec 300  两次自动重登尝试的基础间隔（失败后倍增，最多 900 秒）
+-NoAutoRelogin           关闭自动重登，退回“只报警 + 弹扫码窗口”
+```
+
+判断守护还活着的最快方式：
+
+```powershell
+unnameko status          # 看「守护进程」一行
+Get-Content tools\qqbot_health.txt   # 看心跳时间戳是否在 1 分钟内
+```
+
+### 16.6 症状对照
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 账号变“下线”后机器人再无反应，端口仍在监听 | NapCat 掉线但 OneBot 服务照常监听，机器人连着却收不到消息（假在线） | 守护会自动尝试快速登录 / 重建会话（见 16.3）；也可 `-Action restart-napcat` 手动重登 |
+| 日志里每 2 分钟出现 `Login Error,ErrType: 1 ErrCode: 3` + 刷新二维码 | 启动 NapCat 时没传 `-q <QQ号>`，只走二维码登录，而没人扫码 | 守护默认已带 `-q`；快速登录失效时配置 `.env` 密码回退（见 16.3） |
+| 日志出现 `你的用户身份已失效，为保证账号安全，请你重新登录` | 快速登录凭证已过期（长时间离线、改密、风控等），重启会话也造不出新凭证 | 扫一次码刷新凭证；或配置 `.env` 密码回退，让守护自动用密码登 |
+| 守护日志出现 `Auto re-login: … captcha / 新设备验证` | 密码登录触发腾讯风控，需要人完成验证 | 打开 NapCat WebUI（<http://127.0.0.1:6099>）完成滑块/设备验证；守护会暂停 30 分钟再重试 |
+| 3001 端口不监听、NapCat 进程不在 | QQ 或 NapCat 进程退出 | 双击 `start_qqbot_watchdog.bat`，守护会自动拉起 |
+| 守护说"启动过 NapCat 但 3001 一直不监听" | **目标 QQ 已经在跑**：NapCat 注入进 QQ，QQ 单实例把这次注入顶掉了（以前会误报成"QQ 版本不匹配"） | 关掉那些 QQ 窗口再按 `s`；或在控制台回答 `y` 让守护先结束它们（`-KillConflictingQQ`）。见 13.1 |
+| 启动的 NapCat 跑在"另一套 QQ"里 | 两个 QQ 安装（`F:\bootmain\QQ.exe`、`C:\Program Files\Tencent\QQNT\QQ.exe`）各能起一个实例 | 面板的"启动方式"会显示当前 profile；确认 `tools\napcat_profiles.json` 里的 `qqExe` 是你想要的那套 |
+| NapCat 启动后立刻退出或登录即掉线 | NapCat 包与本机 QQ 版本不匹配 | 换适配本机 QQ 版本的新版 NapCat.Shell（见 16.2） |
+| 登录提示“复杂网络环境/需手机热点” | 网络环境被风控判定异常 | 换成稳定直连网络，避免在 VPN/代理切换时登录 |
+| 端口在监听、进程也活着，但消息无响应 | 连接假死（半死连接） | `get_status` 探活**识别不了**（账号仍报在线）；手动重启控制台按 `r`，必要时在 `qq_adapter.py` 增加心跳 |
+| 同一条消息回两遍 | 两个 qq_bot 实例都连着 NapCat（见 16.4） | `-Action dedupe`；守护已加防重复，别再混用两种启动方式 |
+
+现场检查命令：
+
+```powershell
+# 一键体检：守护 / 机器人 / 端口 / 心跳
+powershell -ExecutionPolicy Bypass -File qqbot_control.ps1 -Action status
+
+# 端口是否在监听
+Get-NetTCPConnection -State Listen -LocalPort 3000,3001,6099
+
+# 守护日志与 NapCat 日志
+Get-Content tools\logs\qqbot_watchdog.log -Tail 40
+Get-Content F:\NapCat.Shell\logs\*.log -Tail 40
+```
+
+NapCat 侧已为你配置好的内容（`F:\NapCat.Shell\config\`）：
+
+- `onebot11_3876695839.json`：HTTP 服务器 `127.0.0.1:3000`、WebSocket 服务器
+  `127.0.0.1:3001`（`messagePostFormat: array`，心跳 30 秒）
+- `napcat_3876695839.json` / `napcat.json`：`fileLog: true`，掉线原因可从文件日志追溯
+- `webui.json`：`autoLoginAccount: 3876695839`，重启后自动登录，无需重复扫码
+
+注意：QQ 每次大版本自动更新后，都需要重新确认 NapCat 版本是否仍受支持。
+`F:\NapCatInstaller.exe` 的“下载QQ”步骤依赖腾讯的版本直链，随时可能 404；
+本机 QQ 已装好时不需要这一步，也不建议重跑安装器。

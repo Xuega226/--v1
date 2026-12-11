@@ -18,6 +18,7 @@ venv/
 
 # Gradio / temp
 *.log
+test_tmp/
 qq_sessions/
 qq_workspace/embedding_models/
 qq_workspace/vision_cache/
@@ -33,13 +34,34 @@ qwen_pull*.log
 GPT-SoVITS/
 whisper_models/
 .codex_backups/
+.codex_build/
 desktop_agent/**/bin/
 desktop_agent/**/obj/
+desktop_agent/models/live2d/*/
+desktop_agent/live2d/*.exe
+desktop_agent/live2d/*.dll
+desktop_agent/live2d/*.pdb
 
 # Runtime state and user-generated/private workspaces
 agent_sessions/
 agent_workspace/
 wechat_sessions/
 tts_output/
+generated_images/
 test_tts.mp3
 qq_workspace/
+
+# Local development harness snapshots and execution logs
+.harness/
+
+# Local temporary test directories, external tools, logs and shortcuts
+.test_tmp/
+.dot_tmp/
+notdot_tmp/
+wtest/
+bar/
+module/
+tools/logs/
+tools/qqbot_health.txt
+*.lnk
+

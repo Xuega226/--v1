@@ -6,6 +6,8 @@ import re
 import threading
 import time
 
+from atomic_io import atomic_write_json
+
 
 _RISK_RULES = (
     ("色情或性骚扰", re.compile(
@@ -165,7 +167,4 @@ class RiskManager:
 
     def _save(self):
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        temp_path = self.path + ".tmp"
-        with open(temp_path, "w", encoding="utf-8") as file:
-            json.dump(self._records, file, ensure_ascii=False, indent=2)
-        os.replace(temp_path, self.path)
+        atomic_write_json(self.path, self._records, indent=2)

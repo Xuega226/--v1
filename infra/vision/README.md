@@ -1,38 +1,45 @@
-# QQ 图片识别服务
+# QQ 图片识别（已改为云端原生读图）
 
-图片识别分为两个互相独立的本地服务：
+图片识别现在直接调用 DeepSeek 多模态接口，由 `deepseek-flash` 原生读图，
+**本机不再需要任何视觉服务**。
 
-- PaddleOCR 在 Docker 的 CPU 容器中提取文字，监听 `127.0.0.1:8088`。
-- Windows 原生 Ollama 用 `qwen3-vl:2b` 按需调用 GPU，监听 `127.0.0.1:11434`；
-  每次识别后立即卸载模型。原生运行避免 Docker CUDA 镜像额外占用数 GB 磁盘。
+原来的两个本地服务已废弃，保留在本目录仅为历史参考：
 
-## 启动与检查
+- ~~PaddleOCR（Docker，`127.0.0.1:8088`）~~
+- ~~Ollama + `qwen3-vl:2b`（`127.0.0.1:11434`）~~
 
-```powershell
-docker compose -f infra/vision/compose.yaml up -d
-ollama pull qwen3-vl:2b
+## 现在的用法
 
-Invoke-RestMethod http://127.0.0.1:8088/health
-Invoke-RestMethod http://127.0.0.1:11434/api/tags
+只需在 `.env` 中确认：
+
+```dotenv
+DEEPSEEK_API_KEY=sk-xxx
+VISION_MODEL=deepseek-flash
 ```
 
-OCR 首次真正识别图片时会下载模型，因此第一次可能需要几分钟。模型缓存保存在
-Docker 命名卷中，重建容器不会重复下载。Qwen 模型由 Windows Ollama 保存在用户模型
-目录中。若 OCR 暂时离线，机器人仍会降级为只用视觉模型识别。
+图片会以 `image_url` 数据块直接发给接口，识别结果按图片哈希缓存到
+`qq_sessions/vision_cache.db`，归一化后的副本放在 `qq_workspace/vision_cache/images/`。
+
+注意：`deepseek-flash` 就是 **DeepSeek-V4.1-Flash**，原生支持图片输入（上下文 1M）。
+旧名 `deepseek-v4-flash` / `deepseek-v4-flash-vision-exp` 已退役，只是被临时路由到 V4.1 Flash。
+`deepseek-v4-pro` 读不了图，不要用它做读图模型（该名字将于 2026-09-14 起也路由到 V4.1 Flash）。
 
 ## QQ 中的触发方式
 
 - 发送图片并 `@机器人`，或同时说“看看这张图 / 识图 / 图里是什么”。
 - 回复一条带图片的消息，再 `@机器人` 或说“看看”。
 - 跑团进行中，发给机器人的图片会自动识别。
-- `/vision status` 查看视觉模型、OCR 和缓存状态。
+- `/vision status` 查看读图模型、接口和缓存状态。
 
-同一轮只分析第一张图，结果按图片内容哈希缓存。视觉识别结果只注入当前一轮，长期
-聊天记录只保存“附带图片”标记，避免上下文持续膨胀。
+同一轮最多分析 `VISION_MAX_IMAGES` 张（默认 3），识别结果只注入当前一轮，
+长期聊天记录只保存“附带图片”标记，避免上下文持续膨胀。
 
-## 停止
+## 如果仍想跑旧的本地服务
+
+`compose.yaml` 与 `paddleocr/` 未删除，仍可手动启动以供其他用途，但机器人已经不会调用它们：
 
 ```powershell
+docker compose -f infra/vision/compose.yaml up -d
 docker compose -f infra/vision/compose.yaml down
 ```
 

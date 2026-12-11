@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
-import os
 from pathlib import Path
 import threading
 import time
 import uuid
 from typing import Any
+
+from atomic_io import atomic_write_json
 
 
 ACTIVE_TASK_STATES = ("draft", "waiting_approval", "running", "paused")
@@ -45,9 +46,7 @@ class DesktopProjectManager:
             pass
 
     def _save(self) -> None:
-        temp = self.path.with_suffix(self.path.suffix + ".tmp")
-        temp.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temp, self.path)
+        atomic_write_json(self.path, self._state, indent=2)
 
     def _record(self, project: dict[str, Any], event: str, summary: str, now: float, **details: Any) -> None:
         entry = {
@@ -190,6 +189,11 @@ class DesktopProjectManager:
                 "created_at": float(step.get("completed_at") or now),
                 "updated_at": now,
             }
+            sections = output.get("required_sections")
+            if isinstance(sections, list):
+                artifact["required_sections"] = [str(item).strip()[:120] for item in sections if str(item).strip()][:30]
+            elif existing and existing.get("required_sections"):
+                artifact["required_sections"] = list(existing["required_sections"])
             if existing:
                 existing.update(artifact)
             else:
@@ -252,11 +256,13 @@ class DesktopProjectManager:
                         f"只读检查 {path} 的版式、标题、图表一致性和错字，先生成检查计划。",
                     ))
                 elif role == "document":
+                    markdown = Path(path).suffix.lower() == ".md"
                     proposals.append((
-                        "document_review", "检查文档结构并整理摘要",
+                        "document_review", "检查 Markdown 结构与本地链接" if markdown else "检查文档结构并整理摘要",
                         "项目文档已经生成，但还没有登记校对或摘要任务。",
                         path, "先生成计划预览，不修改原文件",
-                        f"只读检查 {path} 的结构与错字，并生成摘要计划，不要直接修改文件。",
+                        (f"只读检查 {path} 的标题结构、章节和本地链接，输出具体位置与依据，不修改原文件。"
+                         if markdown else f"只读检查 {path} 的结构与错字，并生成摘要计划，不要直接修改文件。"),
                     ))
             if len(project["artifacts"]) >= 3:
                 proposals.append((

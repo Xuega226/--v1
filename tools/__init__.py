@@ -6,6 +6,7 @@ from .web_tools import WebFetchTool, WebSearchTool
 from .sticker_tools import StickerSearchTool
 from .owner_tools import CheckOwnerTool
 from .tts_tool import TTSTool
+from .image_generation import ImageGenerationTool
 from .trpg_tools import (
     CreateCharacterTool, ViewCharacterTool, ListCharactersTool,
     AttributeCheckTool, UpdateCharacterTool, DeleteCharacterTool,
@@ -22,6 +23,7 @@ __all__ = [
     "StickerSearchTool",
     "CheckOwnerTool",
     "TTSTool",
+    "ImageGenerationTool",
     "CreateCharacterTool", "ViewCharacterTool", "ListCharactersTool",
     "AttributeCheckTool", "UpdateCharacterTool", "DeleteCharacterTool",
     "CombatInitiativeTool", "NextTurnTool", "GameSessionTool",

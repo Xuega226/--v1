@@ -1,0 +1,4 @@
+interface:
+  display_name: "未名子自动开发"
+  short_description: "在当前对话启动、继续或查看 Codex 规划与 DeepSeek 执行的开发任务"
+  default_prompt: "使用 $unnameko-workflow 执行下面的开发需求，并在当前对话跟踪进度、汇报验收结果："

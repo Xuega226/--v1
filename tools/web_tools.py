@@ -1,7 +1,12 @@
 """联网搜索工具 — web_fetch + web_search。
 
-web_fetch: 直接抓取网页内容
-web_search: 调用搜索引擎 API 搜索（支持 Bing / Brave / SearXNG / DuckDuckGo）
+web_fetch: 抓取网页内容（DeepSeek 官方 Fetch 优先，失败回退本地 HTML 解析）
+web_search: 调用搜索引擎（DeepSeek 官方 Search 优先，失败回退 bing_html /
+            Bing API / Brave / SearXNG / DuckDuckGo）
+
+为什么有 bing_html：DuckDuckGo 与公共 SearXNG 实例在部分网络（例如中国大陆）会被
+直接重置连接（ConnectionResetError 10054），而 cn.bing.com 可达。默认配置是 "auto"，
+按可达性依次回退，所以单点被墙不会让"联网"整条链路不可用。
 
 安全措施：
 - SSRF 防护：拒绝内网/保留 IP
@@ -11,6 +16,7 @@ web_search: 调用搜索引擎 API 搜索（支持 Bing / Brave / SearXNG / Duck
 - HTML 正文提取（stdlib html.parser）
 """
 
+import html as html_module
 import ipaddress
 import re
 import socket
@@ -136,6 +142,27 @@ def _extract_text(html: str, url: str) -> str:
     return text
 
 
+def _fetch_via_deepseek(url: str, api_key: str, base_url: str) -> tuple[str, str]:
+    """调用 DeepSeek 官方 Fetch API，返回 (标题, Markdown 正文)。
+
+    计费按成功请求：每 1000 次 5 元；失败/空正文不计费。
+    """
+    resp = requests.post(
+        f"{base_url}/v1/tools/fetch",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={"url": url},
+        timeout=45,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise ValueError("Fetch 接口返回格式异常")
+    return str(data.get("title") or ""), str(data.get("content") or "")
+
+
 # ── 工具类 ───────────────────────────────────────────────
 class WebFetchTool(Tool):
     """抓取网页内容并提取文字摘要。"""
@@ -162,6 +189,50 @@ class WebFetchTool(Tool):
         clean_url, error = _validate_url(url)
         if error:
             return f"[web_fetch] 安全拒绝 — {error}"
+
+        # 1.5 优先使用 DeepSeek 官方 Fetch（Markdown 正文，复杂页面更干净）；
+        #     失败时按配置回退到本地 HTML 解析。
+        from config import (
+            WEB_FETCH_ENGINE,
+            DEEPSEEK_SEARCH_API_KEY,
+            DEEPSEEK_SEARCH_BASE_URL,
+        )
+
+        fetch_engine = (WEB_FETCH_ENGINE or "auto").lower()
+        deepseek_note = ""
+        if fetch_engine == "deepseek" and not DEEPSEEK_SEARCH_API_KEY:
+            return "[web_fetch] WEB_FETCH_ENGINE=deepseek，但未配置 DEEPSEEK_SEARCH_API_KEY / DEEPSEEK_API_KEY"
+        if fetch_engine in ("auto", "deepseek"):
+            fetch_error = ""
+            try:
+                title, content = _fetch_via_deepseek(
+                    clean_url, DEEPSEEK_SEARCH_API_KEY, DEEPSEEK_SEARCH_BASE_URL
+                )
+                content = content.strip()
+                if content:
+                    if len(content) > 3500:
+                        content = content[:3500] + "\n…（内容过长，已截断前3500字符）"
+                    return (
+                        "[网页内容开始]\n"
+                        f"来源: {clean_url}\n"
+                        f"引擎: DeepSeek Fetch · {title or '（无标题）'}\n"
+                        "---\n"
+                        f"{content}\n"
+                        "[网页内容结束]"
+                    )
+                fetch_error = "返回空正文"
+            except requests.exceptions.HTTPError as exc:
+                status = exc.response.status_code if exc.response is not None else "?"
+                fetch_error = f"HTTP {status}"
+            except requests.exceptions.RequestException as exc:
+                fetch_error = type(exc).__name__
+            except (ValueError, KeyError) as exc:
+                fetch_error = f"响应异常 {type(exc).__name__}"
+            if fetch_error:
+                deepseek_note = f"（DeepSeek Fetch 失败: {fetch_error}，已回退本地抓取）"
+                print(f"[web_fetch] DeepSeek Fetch 失败，回退本地: {clean_url} — {fetch_error}")
+                if fetch_engine == "deepseek":
+                    return f"[web_fetch] DeepSeek Fetch 失败：{fetch_error}"
 
         # 2. 发起请求
         headers = {
@@ -230,6 +301,8 @@ class WebFetchTool(Tool):
         status_line = f"HTTP {resp.status_code} · {total} 字节"
         if truncated:
             status_line += "（已截断）"
+        if deepseek_note:
+            status_line += " · " + deepseek_note
 
         # 用清晰标记包裹网页内容，降低 prompt injection 风险
         return (
@@ -247,6 +320,38 @@ class WebFetchTool(Tool):
 # ═══════════════════════════════════════════════════════════
 
 _SEARCH_TIMEOUT = 10  # 秒
+
+
+def _search_via_deepseek(query: str, count: int, api_key: str, base_url: str) -> list[dict]:
+    """调用 DeepSeek 官方 Search API（自研搜索引擎，按成功请求计费）。"""
+    resp = requests.post(
+        f"{base_url}/v1/tools/search",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={"query": query, "count": max(1, min(count, 50))},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    results = []
+    for item in (data.get("results") or [])[:count]:
+        if not isinstance(item, dict):
+            continue
+        results.append(
+            {
+                "title": item.get("title", ""),
+                "url": item.get("url", ""),
+                "snippet": item.get("snippet", ""),
+                "summary": item.get("summary", ""),
+                "date": item.get("date") or "",
+                "authority": item.get("authority"),
+                "rerank_score": item.get("rerank_score"),
+                "site_name": item.get("site_name") or "",
+            }
+        )
+    return results
 
 
 def _search_via_bing(query: str, count: int, api_key: str, endpoint: str) -> list[dict]:
@@ -381,6 +486,51 @@ def _search_via_duckduckgo(query: str, count: int) -> list[dict]:
     return results
 
 
+def _search_via_bing_html(query: str, count: int) -> list[dict]:
+    """通过 cn.bing.com 的 HTML 结果页搜索（免费、无需 API Key）。
+
+    存在的理由：实测在部分网络下 DuckDuckGo 与公共 SearXNG 会被重置连接
+    （ConnectionResetError 10054），而 cn.bing.com 正常返回。Bing 的 HTML 结构比
+    DuckDuckGo 稳定（结果都在 <li class="b_algo"> 里），所以这个后端比 DuckDuckGo
+    那个更不容易碎。
+    """
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    resp = requests.get(
+        "https://cn.bing.com/search",
+        params={"q": query, "count": max(count, 10)},
+        headers=headers,
+        timeout=_SEARCH_TIMEOUT,
+    )
+    resp.raise_for_status()
+    html = resp.text
+
+    results = []
+    for block in re.findall(r'<li class="b_algo".*?</li>', html, re.DOTALL):
+        link = re.search(r'<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', block, re.DOTALL)
+        if not link:
+            continue
+        url = html_module.unescape(link.group(1)).strip()
+        title = html_module.unescape(re.sub(r"<[^>]+>", "", link.group(2))).strip()
+        snippet_match = re.search(r'<p[^>]*>(.*?)</p>', block, re.DOTALL)
+        snippet = ""
+        if snippet_match:
+            snippet = html_module.unescape(re.sub(r"<[^>]+>", "", snippet_match.group(1))).strip()
+        # Bing wraps some links in its own redirector; keep only real http(s) targets.
+        if title and url.startswith("http"):
+            results.append({"title": title, "url": url, "snippet": snippet})
+        if len(results) >= count:
+            break
+
+    return results
+
+
 # 公共 SearXNG 实例列表（无需注册，零配置）
 # 来源: https://searx.space/ — 自动筛选了在线且支持 JSON API 的实例
 _SEARXNG_PUBLIC_INSTANCES = [
@@ -456,8 +606,9 @@ class WebSearchTool(Tool):
 
     name = "web_search"
     description = (
-        "使用搜索引擎搜索网页，返回标题、URL 和摘要。"
+        "使用搜索引擎搜索网页，返回标题、URL、摘要（含发布时间和站点）。"
         "适用于：查找最新资讯、搜索未知知识、获取实时信息。"
+        "支持站内限定、按时间过滤等语法：site:github.com、after:2026、lang:zh、\"精确短语\"。"
         "返回结果后，可调用 web_fetch 进一步阅读感兴趣的页面。"
         "注意：这是只读操作，不会修改任何文件。"
     )
@@ -480,6 +631,8 @@ class WebSearchTool(Tool):
     def execute(self, query: str, count: int = 5) -> str:
         from config import (
             SEARCH_API_TYPE,
+            DEEPSEEK_SEARCH_API_KEY,
+            DEEPSEEK_SEARCH_BASE_URL,
             BING_SEARCH_API_KEY,
             BING_SEARCH_ENDPOINT,
             BRAVE_SEARCH_API_KEY,
@@ -488,78 +641,120 @@ class WebSearchTool(Tool):
         )
 
         count = min(max(count, 1), 10)
+        count = count or SEARCH_RESULT_COUNT
 
-        # 按配置选择搜索引擎
-        api_type = SEARCH_API_TYPE.lower()
+        # 默认 "auto"：DeepSeek 官方搜索优先（有 Key 时），失败再按可达性回退到免费后端。
+        # 单点被墙（实测 DuckDuckGo 与公共 SearXNG 在部分网络下直接 10054）或接口
+        # 报错都不应该让"联网"整条链路不可用。
+        api_type = (SEARCH_API_TYPE or "auto").lower()
+
+        def _deepseek() -> list[dict]:
+            if not DEEPSEEK_SEARCH_API_KEY:
+                raise RuntimeError("未配置 DEEPSEEK_SEARCH_API_KEY / DEEPSEEK_API_KEY")
+            return _search_via_deepseek(
+                query, count, DEEPSEEK_SEARCH_API_KEY, DEEPSEEK_SEARCH_BASE_URL
+            )
+
+        def _bing_api() -> list[dict]:
+            if not BING_SEARCH_API_KEY:
+                raise RuntimeError("未配置 BING_SEARCH_API_KEY")
+            return _search_via_bing(query, count, BING_SEARCH_API_KEY, BING_SEARCH_ENDPOINT)
+
+        def _brave() -> list[dict]:
+            if not BRAVE_SEARCH_API_KEY:
+                raise RuntimeError("未配置 BRAVE_SEARCH_API_KEY")
+            return _search_via_brave(query, count, BRAVE_SEARCH_API_KEY)
+
+        def _searxng() -> list[dict]:
+            return _search_via_searxng(query, count, SEARXNG_URL)
+
+        def _ddg() -> list[dict]:
+            return _search_via_duckduckgo(query, count)
+
+        def _bing_html() -> list[dict]:
+            return _search_via_bing_html(query, count)
+
+        by_type = {
+            "deepseek": [("deepseek", _deepseek)],
+            "bing": [("bing-api", _bing_api)],
+            "brave": [("brave", _brave)],
+            "searxng": [("searxng", _searxng)],
+            "duckduckgo": [("duckduckgo", _ddg)],
+            "bing_html": [("bing-html", _bing_html)],
+        }
+        if api_type == "auto":
+            chain = []
+            if DEEPSEEK_SEARCH_API_KEY:
+                chain.append(("deepseek", _deepseek))
+            chain.append(("bing-html", _bing_html))
+            if BING_SEARCH_API_KEY:
+                chain.append(("bing-api", _bing_api))
+            if BRAVE_SEARCH_API_KEY:
+                chain.append(("brave", _brave))
+            chain += [("duckduckgo", _ddg), ("searxng", _searxng)]
+        elif api_type in by_type:
+            chain = by_type[api_type]
+        else:
+            return (
+                f"[web_search] 未知的搜索引擎类型: {api_type}。"
+                f"请在 .env 中设置 SEARCH_API_TYPE 为 auto/deepseek/bing_html/bing/brave/searxng/duckduckgo"
+            )
+
         results = []
-
-        try:
-            if api_type == "bing":
-                if not BING_SEARCH_API_KEY:
-                    return (
-                        "[web_search] 未配置 BING_SEARCH_API_KEY，请在 .env 中设置。\n"
-                        "获取 API Key: https://portal.azure.com → 创建 Bing Search 资源"
-                    )
-                results = _search_via_bing(
-                    query, count or SEARCH_RESULT_COUNT,
-                    BING_SEARCH_API_KEY, BING_SEARCH_ENDPOINT,
-                )
-
-            elif api_type == "brave":
-                if not BRAVE_SEARCH_API_KEY:
-                    return (
-                        "[web_search] 未配置 BRAVE_SEARCH_API_KEY，请在 .env 中设置。\n"
-                        "免费获取: https://brave.com/search/api/"
-                    )
-                results = _search_via_brave(
-                    query, count or SEARCH_RESULT_COUNT,
-                    BRAVE_SEARCH_API_KEY,
-                )
-
-            elif api_type == "searxng":
-                results = _search_via_searxng(
-                    query, count or SEARCH_RESULT_COUNT,
-                    SEARXNG_URL,
-                )
-
-            elif api_type == "duckduckgo":
-                results = _search_via_duckduckgo(
-                    query, count or SEARCH_RESULT_COUNT,
-                )
-
-            else:
-                return (
-                    f"[web_search] 未知的搜索引擎类型: {api_type}。"
-                    f"请在 .env 中设置 SEARCH_API_TYPE 为 bing/brave/searxng/duckduckgo"
-                )
-
-        except requests.exceptions.Timeout:
-            return f"[web_search] 搜索超时（>{_SEARCH_TIMEOUT}s）: {query}"
-        except requests.exceptions.HTTPError as e:
-            status = e.response.status_code if e.response else "?"
-            body = ""
+        attempts = []
+        engine_used = api_type
+        for name, run in chain:
             try:
-                body = e.response.text[:500] if e.response else ""
-            except Exception:
-                pass
-            return f"[web_search] API 返回错误 HTTP {status}:\n{body}"
-        except requests.exceptions.RequestException as e:
-            return f"[web_search] 搜索请求失败: {e}"
-        except RuntimeError as e:
-            return f"[web_search] {e}"
+                results = run() or []
+                if results:
+                    engine_used = name
+                    break
+                attempts.append(f"{name}: 无结果")
+            except requests.exceptions.Timeout:
+                attempts.append(f"{name}: 超时 (>{_SEARCH_TIMEOUT}s)")
+            except requests.exceptions.HTTPError as e:
+                status = e.response.status_code if e.response is not None else "?"
+                attempts.append(f"{name}: HTTP {status}")
+            except requests.exceptions.RequestException as e:
+                attempts.append(f"{name}: {type(e).__name__}")
+            except RuntimeError as e:
+                attempts.append(f"{name}: {e}")
+
+        if not results and len(attempts) > 1:
+            # Every backend failed: name them all, because "联网不可用" without the
+            # reason is what makes this impossible to diagnose from chat.
+            return (
+                f"[web_search] 所有搜索后端都失败了（{query}）:\n"
+                + "\n".join("  - " + a for a in attempts)
+                + "\n可设 SEARCH_API_TYPE 指定后端，或配置 BING_SEARCH_API_KEY / BRAVE_SEARCH_API_KEY。"
+            )
 
         if not results:
             return f"[web_search] 搜索「{query}」未找到结果，请尝试更换关键词。"
 
-        # 格式化输出
+        # 格式化输出（DeepSeek 结果额外带发布时间/权威度/长摘要，方便模型判断时效与可信度）
         lines = [
-            f"[搜索结果] 关键词: {query} · 引擎: {api_type} · 共 {len(results)} 条",
+            f"[搜索结果] 关键词: {query} · 引擎: {engine_used} · 共 {len(results)} 条",
             "─" * 50,
         ]
         for i, r in enumerate(results, 1):
             lines.append(f"{i}. {r['title']}")
             lines.append(f"   URL: {r['url']}")
-            lines.append(f"   摘要: {r['snippet'][:300]}")
+            meta = []
+            date = str(r.get("date") or "")[:10]
+            if date:
+                meta.append(f"时间: {date}")
+            authority = r.get("authority")
+            if authority not in (None, "", -1):
+                meta.append(f"权威度: {authority}")
+            site_name = str(r.get("site_name") or "")
+            if site_name:
+                meta.append(f"站点: {site_name}")
+            if meta:
+                lines.append("   " + " · ".join(meta))
+            body = str(r.get("summary") or r.get("snippet") or "").strip()
+            if body:
+                lines.append(f"   摘要: {body[:500]}")
             lines.append("")
 
         return "\n".join(lines)

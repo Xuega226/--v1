@@ -26,7 +26,7 @@ $wpfSourceRoot = Split-Path -Parent $wpfProject
 $wpfNeedsBuild = -not (Test-Path -LiteralPath $wpfExe)
 if (-not $wpfNeedsBuild) {
     $wpfBuiltAt = (Get-Item -LiteralPath $wpfExe).LastWriteTimeUtc
-    $wpfNeedsBuild = [bool](Get-ChildItem -LiteralPath $wpfSourceRoot -File | Where-Object {
+    $wpfNeedsBuild = [bool](Get-ChildItem -LiteralPath $wpfSourceRoot -File -Recurse | Where-Object {
         $_.Extension -in @('.cs', '.xaml') -or $_.Name -eq 'Unnameko.Desktop.csproj'
     } | Where-Object { $_.LastWriteTimeUtc -gt $wpfBuiltAt } | Select-Object -First 1)
 }

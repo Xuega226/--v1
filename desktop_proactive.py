@@ -9,13 +9,15 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timedelta
 import json
-import os
 from pathlib import Path
 import re
 import threading
 import time
 import uuid
 from typing import Any
+
+from atomic_io import atomic_write_json
+from event_resolution import resolve_events
 
 
 ACTIVE_CANDIDATE_STATES = ("pending", "emitted", "snoozed")
@@ -118,9 +120,7 @@ class DesktopProactiveManager:
             item.setdefault("seen_at", 0.0)
 
     def _save(self) -> None:
-        temp = self.path.with_suffix(self.path.suffix + ".tmp")
-        temp.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temp, self.path)
+        atomic_write_json(self.path, self._state, indent=2)
 
     @staticmethod
     def _day(now: float) -> str:
@@ -162,11 +162,17 @@ class DesktopProactiveManager:
             loop = self._loop(str(active.get("loop_id", ""))) if active else None
             if not loop and now <= float(self._state.get("awaiting_reply_until", 0.0)):
                 loop = self._loop(str(self._state.get("awaiting_reply_loop_id", "")))
+            pending = [item for item in self._state["open_loops"]
+                       if item.get("status") in (*ACTIVE_LOOP_STATES, "observed")
+                       and float(item.get("created_at", 0)) <= now]
+            context_index = next((i for i, item in enumerate(pending) if item is loop), None)
+            resolutions = resolve_events(clean, [str(item.get("content", "")) for item in pending],
+                                         contextual_index=context_index)
+            for result in resolutions:
+                self._set_loop_status(pending[result.index], result.status, now, result.evidence)
             if loop and clean:
-                if re.search(r"(?:完成|做完|交了|解决|弄好|结束|已经好了)", clean):
-                    self._set_loop_status(loop, "resolved", now, "主人在回应中确认已经完成")
-                elif re.search(r"(?:算了|不做了|取消|放弃|不用管)", clean):
-                    self._set_loop_status(loop, "abandoned", now, "主人表示不再继续")
+                if loop.get("status") not in (*ACTIVE_LOOP_STATES, "observed"):
+                    pass
                 elif re.search(r"(?:以后再说|晚点|过会|改天|还没)", clean):
                     self._postpone_loop(loop, now + 24 * 3600, now, "主人表示稍后再处理")
                 else:
@@ -247,11 +253,25 @@ class DesktopProactiveManager:
             self._save()
             return deepcopy(candidate)
 
-    def sync_open_loops(self, memories: list[dict[str, Any]], now: float | None = None) -> None:
+    def tracked_memory_ids(self) -> list[str]:
+        with self._lock:
+            return [str(item["memory_id"]) for item in self._state["open_loops"]
+                    if item.get("memory_id") and item.get("status") in (*ACTIVE_LOOP_STATES, "observed")]
+
+    def sync_open_loops(self, memories: list[dict[str, Any]], now: float | None = None,
+                        *, source_states: dict[str, str] | None = None) -> None:
         now = time.time() if now is None else float(now)
         with self._lock:
+            states = source_states or {}
+            for loop in self._state["open_loops"]:
+                state = states.get(str(loop.get("memory_id", "")))
+                if state and state not in ("active", "candidate") and loop.get("status") in (*ACTIVE_LOOP_STATES, "observed"):
+                    outcome = state if state in ("resolved", "abandoned") else "dismissed"
+                    self._set_loop_status(loop, outcome, now, "来源记忆已更新或移除")
             for memory in memories:
-                if str(memory.get("kind", "")) != "open_loop":
+                if (str(memory.get("kind", "")) != "open_loop"
+                        or memory.get("status", "active") != "active"
+                        or states.get(str(memory.get("memory_id", "")), "active") != "active"):
                     continue
                 memory_id = str(memory.get("memory_id", ""))
                 content = str(memory.get("content", "")).strip()
@@ -367,6 +387,7 @@ class DesktopProactiveManager:
         full_screen: bool,
         window_visible: bool = True,
         now: float | None = None,
+        companion_quiet: bool = False,
     ) -> dict[str, Any] | None:
         now = time.time() if now is None else float(now)
         idle = max(0.0, float(idle_seconds))
@@ -407,7 +428,8 @@ class DesktopProactiveManager:
                     )
                     self._state["last_night_date"] = today
             self._save()
-        return self.tick(visible=visible, full_screen=full_screen, idle_seconds=idle, now=now)
+        return self.tick(visible=visible, full_screen=full_screen, idle_seconds=idle, now=now,
+                         companion_quiet=companion_quiet)
 
     def note_task_completed(self, task: dict[str, Any], now: float | None = None) -> None:
         now = time.time() if now is None else float(now)
@@ -433,11 +455,14 @@ class DesktopProactiveManager:
             suggested_action=suggestion, budget_cost=0, now=now, expires_at=now + 86400,
         )
 
-    def tick(self, *, visible: bool, full_screen: bool, idle_seconds: float, now: float | None = None) -> dict[str, Any] | None:
+    def tick(self, *, visible: bool, full_screen: bool, idle_seconds: float, now: float | None = None,
+             companion_quiet: bool = False) -> dict[str, Any] | None:
         now = time.time() if now is None else float(now)
         with self._lock:
             self._trim(now)
             general = self._general_suppression(now, visible, full_screen, idle_seconds)
+            if companion_quiet:
+                general.append("主人希望安静陪伴")
             active_id = str(self._state.get("active_prompt_id", ""))
             if active_id and self._candidate(active_id):
                 general.append("已有一条主动消息等待主人处理")
@@ -698,8 +723,9 @@ class DesktopProactiveManager:
             item = self._candidate(str(candidate_id))
             if not item:
                 return self.status(now)
-            status = status if status in ("sent", "displayed", "seen") else "sent"
-            item["delivery_status"] = status
+            status = status if status in ("sent", "displayed", "seen", "held_quiet", "queued") else "sent"
+            item["companion_held"] = status == "held_quiet"
+            item["delivery_status"] = "queued" if status == "held_quiet" else status
             if status == "sent":
                 item["delivery_attempts"] = int(item.get("delivery_attempts", 0)) + 1
             elif status == "displayed":
@@ -722,17 +748,33 @@ class DesktopProactiveManager:
 
     @staticmethod
     def _delivery_text(status: str) -> str:
-        return {"sent": "发送到窗口", "displayed": "显示", "seen": "查看"}.get(status, status)
+        return {"sent": "发送到窗口", "displayed": "显示", "seen": "查看", "queued": "重新排队",
+                "held_quiet": "因安静陪伴暂缓"}.get(status, status)
 
     def _set_loop_status(self, loop: dict[str, Any], status: str, now: float, result: str) -> None:
         loop["status"] = status
         loop["updated_at"] = now
         loop["last_result"] = result[:180]
+        if self._state.get("awaiting_reply_loop_id") == loop.get("loop_id"):
+            self._state["awaiting_reply_loop_id"] = ""
+            self._state["awaiting_reply_until"] = 0.0
         for item in self._state["candidates"]:
-            if item.get("loop_id") == loop.get("loop_id") and item.get("status") in ACTIVE_CANDIDATE_STATES:
+            if item.get("loop_id") == loop.get("loop_id") and item.get("status") in (*ACTIVE_CANDIDATE_STATES, "batched"):
                 item["status"] = "resolved" if status == "resolved" else "dismissed"
                 if self._state.get("active_prompt_id") == item.get("id"):
                     self._state["active_prompt_id"] = ""
+                # A queued digest embeds the old reminder text. Retire it and
+                # return its other children to the queue for a fresh summary.
+                digest = self._candidate(str(item.get("digest_id", "")))
+                if digest and digest.get("status") in ACTIVE_CANDIDATE_STATES:
+                    digest["status"] = "dismissed"
+                    if self._state.get("active_prompt_id") == digest.get("id"):
+                        self._state["active_prompt_id"] = ""
+                    for child_id in digest.get("child_ids", []):
+                        child = self._candidate(str(child_id))
+                        if child and child.get("status") == "batched":
+                            child["status"] = "pending"
+                            child.pop("digest_id", None)
         self._record("loop_closed", f"待续事项已{self._loop_status_text(status)}：{loop.get('content', '')}", now, loop_id=loop.get("loop_id", ""), status=status)
 
     def _postpone_loop(self, loop: dict[str, Any], due: float, now: float, result: str) -> None:

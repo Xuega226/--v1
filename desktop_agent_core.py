@@ -33,8 +33,11 @@ from typing import Any, Callable
 
 from activity_ledger import ActivityLedger
 from agent import Agent
+from atomic_io import atomic_write_json
 from behavior_planner import BehaviorPlanner
 from daily_state import DailyStateManager
+from desktop_history import bound_desktop_history
+from shared_life import SharedLifeManager
 from memory_lifecycle import MemoryLifecycleManager
 from vision_manager import VisionManager
 from desktop_tasks import DesktopTaskManager, TaskError
@@ -64,6 +67,8 @@ from config import (
     DESKTOP_AGENT_AUTONOMY_FILE,
     DESKTOP_AGENT_DRAFTS_DIR,
     DESKTOP_AGENT_SESSION_FILE,
+    IMAGE_GEN_OUTPUT_DIR,
+    IMAGE_GEN_TIMEOUT,
     QQ_ACTIVITY_LEDGER_DB,
     QQ_ACTIVITY_LEDGER_ENABLED,
     QQ_BEHAVIOR_HISTORY_LIMIT,
@@ -82,15 +87,15 @@ from config import (
     QQ_WORKSPACE_DIR,
     VISION_CACHE_DB,
     VISION_CACHE_DIR,
-    VISION_CONTEXT_TOKENS,
+    VISION_API_BASE_URL,
+    VISION_API_KEY,
     VISION_ENABLED,
     VISION_MAX_BYTES,
     VISION_MAX_EDGE,
+    VISION_MAX_IMAGES,
     VISION_MAX_PIXELS,
-    VISION_MIN_FREE_VRAM_MB,
+    VISION_MAX_TOKENS,
     VISION_MODEL,
-    VISION_OCR_URL,
-    VISION_OLLAMA_URL,
     VISION_TIMEOUT,
 )
 
@@ -108,12 +113,23 @@ ALLOWED_TOOL_NAMES = {
     "random_topic",
     "random_pick",
     "tts",
+    "generate_image",
 }
 
-DESKTOP_SYSTEM_PROMPT = shared_persona_prompt(surface_rules=DESKTOP_SURFACE_RULES)
+DESKTOP_SYSTEM_PROMPT = shared_persona_prompt(surface_rules=DESKTOP_SURFACE_RULES) + """【图片生成规则】
+- 主人要求画、生成、绘制或设计一张新图片时，调用 generate_image。
+- 工具成功后只需自然说明图片已生成；桌面窗口会自行显示图片，不要输出本地路径或 QQ CQ 码。
+"""
 
 _SHORT_TOUCH_RE = re.compile(r"^[（(]?(?:摸摸头|摸头|摸摸|抱抱|拍拍)[）)]?[~～。！!…]*$")
 _KAOMOJI_MARKERS = ("｡･ω･｡", "´▽｀", "*/ω＼*", "•̀ ω •́", ">_<", "qwq", "OwO")
+# 桌面通道偏爱颜文字，但固定补同一个会显得机械，这里按回复内容稳定地挑一个。
+_SUFFIX_KAOMOJI = (" (｡･ω･｡)", " (*´▽`*)", " (｡>ω<｡)", " (*/ω＼*)", " (>_<)", " (｡•̀ᴗ-)✧")
+# 允许颜文字堆叠：模型自己写的颜文字不好穷举，这里只要求括号对里是颜文字常见字符，
+# 用来判断"这一轮堆到上限没有"，避免兜底再补一个凑成三四个。
+_KAOMOJI_SHAPE_RE = re.compile(r"[（(][^（()）\s]{1,12}[）)]")
+_KAOMOJI_SHAPE_CHARS = set("・･ω∀≧≦°′`´｀＾^ヮᴗ∇╥﹏╯╰ノﾉᐛᵕฅᓚᓗ♡♥✧✦ゝゞ｡ฺー―—>＜<；;。.~～")
+_KAOMOJI_STACK_LIMIT = 3
 
 
 def _absolute(path: str) -> str:
@@ -122,11 +138,7 @@ def _absolute(path: str) -> str:
 
 
 def _atomic_json_write(path: str, value: Any) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_suffix(target.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, target)
+    atomic_write_json(path, value, indent=2)
 
 
 class RuntimeStore:
@@ -222,6 +234,8 @@ class DesktopConversation:
             enabled=QQ_LIFE_STATE_ENABLED,
             tick_interval=QQ_LIFE_TICK_INTERVAL,
         )
+        owner_key = hashlib.sha256(self.owner_id.encode("utf-8")).hexdigest()[:12]
+        self.shared_life = SharedLifeManager(str(data_dir / f"shared_life-{owner_key}.json"), self.owner_id, ledger=self.ledger)
         self.memory = MemoryLifecycleManager(
             _absolute(QQ_MEMORY_DB),
             enabled=QQ_MEMORY_ENABLED,
@@ -274,15 +288,17 @@ class DesktopConversation:
         *,
         external_context: str = "",
         prepared_response: str = "",
+        event_id: str = "",
     ) -> None:
         clean = " ".join(str(text or "").split())[:8000]
         if not clean:
             raise ValueError("消息不能为空")
-        if not DEEPSEEK_API_KEY:
-            raise RuntimeError("尚未配置 DEEPSEEK_API_KEY，桌面核心已在线但暂时不能生成回复")
-
         with self._lock:
             now = time.time()
+            shared_turn = self.shared_life.prepare_turn(clean, event_id=event_id, now=now)
+            grounded_response = str(prepared_response or shared_turn["response"]).strip()
+            if not DEEPSEEK_API_KEY and not grounded_response:
+                raise RuntimeError("尚未配置 DEEPSEEK_API_KEY，桌面核心已在线但暂时不能生成回复")
             life_state = self.life.observe_event(
                 "owner_message", is_owner=True, significance=0.62, valence=0.12, now=now
             )
@@ -317,6 +333,7 @@ class DesktopConversation:
                 surface="private",
                 text=clean,
                 is_owner=True,
+                prefer_kaomoji=True,
                 direct=True,
                 relationship="主人",
                 mood=str(life_state.get("mood", "平静")),
@@ -328,6 +345,7 @@ class DesktopConversation:
                     plan.prompt,
                     self.life.context(),
                     snapshot.prompt,
+                    shared_turn["context"],
                     str(external_context or "").strip(),
                 ) if value
             )
@@ -335,7 +353,7 @@ class DesktopConversation:
             response_parts: list[str] = []
             succeeded = False
             try:
-                local_response = str(prepared_response or "").strip()
+                local_response = grounded_response
                 if local_response:
                     local_response += self._planned_expression_suffix(local_response, plan.expression)
                 else:
@@ -375,11 +393,14 @@ class DesktopConversation:
                     scope_id=self.scope_id,
                 )
             finally:
-                self.behavior.complete(
-                    plan.plan_id,
-                    succeeded,
-                    detail="desktop reply completed" if succeeded else "desktop reply failed",
-                )
+                try:
+                    self.shared_life.complete_turn(shared_turn, succeeded=succeeded)
+                finally:
+                    self.behavior.complete(
+                        plan.plan_id,
+                        succeeded,
+                        detail="desktop reply completed" if succeeded else "desktop reply failed",
+                    )
 
     def _run_model(
         self,
@@ -410,9 +431,15 @@ class DesktopConversation:
                 event_queue.put(("error", exc))
 
         threading.Thread(target=worker, name="desktop-model-stream", daemon=True).start()
+        active_tool = ""
         while True:
             try:
-                kind, payload = event_queue.get(timeout=DESKTOP_AGENT_RESPONSE_TIMEOUT)
+                inactivity_timeout = (
+                    max(DESKTOP_AGENT_RESPONSE_TIMEOUT, IMAGE_GEN_TIMEOUT + 30)
+                    if active_tool == "generate_image"
+                    else DESKTOP_AGENT_RESPONSE_TIMEOUT
+                )
+                kind, payload = event_queue.get(timeout=inactivity_timeout)
             except queue.Empty:
                 self.agent = self._new_agent()
                 self.agent.messages = clean_messages
@@ -442,7 +469,43 @@ class DesktopConversation:
                 response_parts.append(token)
                 emit({"type": "chat.token", "content": token})
             elif event_type == "tool_call":
-                emit({"type": "chat.tool", "name": event.get("name", "")})
+                active_tool = str(event.get("name", ""))
+                emit({"type": "chat.tool", "name": active_tool})
+            elif event_type == "tool_result":
+                if active_tool == "generate_image":
+                    image_event = self._generated_image_event(event.get("output", ""))
+                    if image_event:
+                        emit(image_event)
+                active_tool = ""
+
+    @staticmethod
+    def _generated_image_event(output: Any) -> dict[str, Any] | None:
+        try:
+            payload = json.loads(str(output))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+        if not isinstance(payload, dict) or not payload.get("ok"):
+            return None
+        if payload.get("kind") != "generated_image":
+            return None
+        raw_path = str(payload.get("path", "")).strip()
+        if not raw_path:
+            return None
+        try:
+            image_path = Path(raw_path).resolve()
+            output_root = Path(_absolute(IMAGE_GEN_OUTPUT_DIR)).resolve()
+            image_path.relative_to(output_root)
+        except (OSError, ValueError):
+            return None
+        if image_path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+            return None
+        if not image_path.is_file():
+            return None
+        return {
+            "type": "chat.image",
+            "path": str(image_path),
+            "prompt_id": str(payload.get("prompt_id", "")),
+        }
 
     def _new_agent(self) -> Agent:
         agent = Agent(safe_mode=True, workspace_dir=_absolute(QQ_WORKSPACE_DIR))
@@ -472,12 +535,39 @@ class DesktopConversation:
             pass
 
     @staticmethod
+    def _kaomoji_count(text: str) -> int:
+        """Count kaomoji already in a reply so stacking never crowds out everything else."""
+
+        clean = str(text or "")
+        count = 0
+        covered: list[tuple[int, int]] = []
+        for match in _KAOMOJI_SHAPE_RE.finditer(clean):
+            body = match.group(0)[1:-1]
+            # 括号对里要真有颜文字符号，避免把“（三分钟）”这类普通括号算成颜文字。
+            if any(character in _KAOMOJI_SHAPE_CHARS for character in body):
+                count += 1
+                covered.append(match.span())
+        lowered = clean.lower()
+        for marker in _KAOMOJI_MARKERS:
+            start = lowered.find(marker.lower())
+            while start >= 0:
+                end = start + len(marker)
+                # 已经落在括号颜文字里的不再重复计数。
+                if not any(left <= start and end <= right for left, right in covered):
+                    count += 1
+                start = lowered.find(marker.lower(), start + 1)
+        return count
+
+    @staticmethod
     def _planned_expression_suffix(text: str, expression: str) -> str:
-        if expression != "kaomoji" or not str(text).strip():
+        clean = str(text).strip()
+        if expression != "kaomoji" or not clean:
             return ""
-        if any(marker.lower() in str(text).lower() for marker in _KAOMOJI_MARKERS):
+        # 允许堆叠，但最多补到上限，避免一段话挂四个以上颜文字。
+        if DesktopConversation._kaomoji_count(clean) >= _KAOMOJI_STACK_LIMIT:
             return ""
-        return " (｡･ω･｡)"
+        digest = hashlib.blake2b(clean.encode("utf-8"), digest_size=2).digest()
+        return _SUFFIX_KAOMOJI[int.from_bytes(digest, "big") % len(_SUFFIX_KAOMOJI)]
 
     @staticmethod
     def _local_gesture_response(text: str, expression: str = "") -> str:
@@ -486,25 +576,25 @@ class DesktopConversation:
             return ""
         if "抱" in clean:
             variants = {
-                "kaomoji": "未名子轻轻扑进主人怀里抱住，小声问主人……可以再抱一会儿吗？ (*/ω＼*)",
-                "meow": "未名子乖乖贴近主人抱住，舍不得太快松开，喵。",
-                "gesture": "未名子轻轻扑进主人怀里，害羞的猫耳抖了抖，蓬松尾巴也悄悄绕了过来。",
-                "plain": "未名子轻轻抱住主人，安心地靠近了一点……可以再抱一会儿吗？",
+                "kaomoji": "主人抱过来的时候，我整只都软下来了……可以就这样再抱一会儿吗？ (*/ω＼*)",
+                "meow": "抱住主人的时候特别安心，我舍不得松开，喵。",
+                "gesture": "我轻轻扑进主人怀里，耳朵抖了一下，尾巴也自己绕过去缠住了。",
+                "plain": "被主人抱着的时候，我心里一下子就安静下来了……可以再待一会儿吗？",
             }
             return variants.get(expression, variants["meow"])
         if "拍" in clean:
             variants = {
-                "kaomoji": "未名子乖乖靠近一点，让主人轻轻拍拍……很舒服的 (｡･ω･｡)",
-                "meow": "未名子乖乖靠近一点，让主人轻轻拍拍，再拍一会儿也可以喵。",
-                "gesture": "未名子乖乖靠近让主人轻轻拍拍，蓬松的尾巴也高兴地晃了起来。",
-                "plain": "未名子乖乖靠近一点让主人轻轻拍拍，心里一下子安稳了许多。",
+                "kaomoji": "主人轻轻拍着的时候，我整个人都放松下来了……很舒服的 (｡･ω･｡)",
+                "meow": "被主人这样拍拍，我心里的事都散了，再拍一会儿也可以喵。",
+                "gesture": "我往主人身边靠了靠，被拍得眯起眼睛，尾巴也高兴地晃了起来。",
+                "plain": "被主人这样轻轻拍拍的时候，我心里安稳了许多，谢谢你。",
             }
             return variants.get(expression, variants["meow"])
         variants = {
-            "kaomoji": "唔……未名子乖乖低下头让主人摸。再摸一会儿也可以的 (*/ω＼*)",
-            "meow": "唔……未名子乖乖凑近让主人摸摸，再摸一会儿也可以的，喵。",
-            "gesture": "唔……未名子乖乖低下头让主人摸，猫耳轻轻抖了一下，尾巴也悄悄缠了过来。",
-            "plain": "唔……未名子乖乖低下头让主人摸，害羞归害羞，却没有躲开。",
+            "kaomoji": "唔……主人的手放上来，我就不想动了，再摸一会儿也可以的 (*/ω＼*)",
+            "meow": "唔……被主人摸摸头的时候最舒服了，我乖乖不动，喵。",
+            "gesture": "我乖乖低下头让主人摸，猫耳轻轻抖了一下，尾巴也悄悄缠了过来。",
+            "plain": "唔……被主人摸着的时候我特别安心，明明有点害羞，还是不想躲开。",
         }
         return variants.get(expression, variants["meow"])
 
@@ -527,15 +617,16 @@ class DesktopConversation:
             messages.pop()
         if len(messages) > 1 and messages[-1].get("role") == "assistant" and messages[-1].get("tool_calls"):
             messages.pop()
-        self.agent.messages = messages
+        self.agent.messages = bound_desktop_history(messages)
 
     def _save_session(self) -> None:
-        messages = self.agent.messages[-80:]
+        messages = self.agent.messages
         if not messages or messages[0].get("role") != "system":
             messages = [{"role": "system", "content": self.agent._system_prompt}, *messages]
+        self.agent.messages = bound_desktop_history(messages)
         _atomic_json_write(
             self.session_file,
-            {"version": 1, "updated_at": time.time(), "messages": messages},
+            {"version": 1, "updated_at": time.time(), "messages": self.agent.messages},
         )
 
 
@@ -1406,16 +1497,16 @@ class DesktopCore:
         self.vision = VisionManager(
             cache_db=_absolute(VISION_CACHE_DB),
             cache_dir=_absolute(VISION_CACHE_DIR),
-            ollama_url=VISION_OLLAMA_URL,
+            api_key=VISION_API_KEY,
+            base_url=VISION_API_BASE_URL,
             model=VISION_MODEL,
-            ocr_url=VISION_OCR_URL,
             enabled=VISION_ENABLED,
             max_bytes=VISION_MAX_BYTES,
             max_pixels=VISION_MAX_PIXELS,
             max_edge=VISION_MAX_EDGE,
-            context_tokens=VISION_CONTEXT_TOKENS,
+            max_images=VISION_MAX_IMAGES,
             timeout=VISION_TIMEOUT,
-            min_free_vram_mb=VISION_MIN_FREE_VRAM_MB,
+            max_tokens=VISION_MAX_TOKENS,
         )
         self.proactive = DesktopProactiveManager(
             _absolute(DESKTOP_AGENT_PROACTIVE_FILE),
@@ -1438,6 +1529,12 @@ class DesktopCore:
         self._chat_lock = threading.Lock()
         self._planning_lock = threading.Lock()
         self._task_execution_lock = threading.Lock()
+        self._music_lock = threading.RLock()
+        self._music_snapshot: dict[str, Any] = {
+            "tracks": [], "current_index": -1, "is_playing": False,
+            "volume": 0.72, "repeat_mode": "Sequential",
+            "position_seconds": 0.0, "duration_seconds": 0.0,
+        }
         self._enqueue_project_opportunities(self.projects.sync_tasks(self.tasks.list_tasks()))
 
     def run(self) -> None:
@@ -1550,12 +1647,19 @@ class DesktopCore:
                 "snapshot": self.proactive.set_temporary_quiet(float(message.get("hours", 12))),
             })
         elif kind == "presence.pulse":
+            companion_quiet = self.conversation.shared_life.quiet
             candidate = self.proactive.note_presence(
                 idle_seconds=float(message.get("idle_seconds", 0.0)),
                 visible=bool(message.get("visible", True)),
                 full_screen=bool(message.get("full_screen", False)),
                 window_visible=bool(message.get("window_visible", True)),
+                companion_quiet=companion_quiet,
             )
+            if not candidate and not companion_quiet:
+                held = self.proactive.recoverable_prompt()
+                if held and held.get("companion_held"):
+                    self.proactive.mark_delivery(str(held["id"]), "queued")
+                    candidate = held
             if candidate:
                 threading.Thread(
                     target=self._deliver_proactive,
@@ -1852,15 +1956,50 @@ class DesktopCore:
         elif kind == "conversation.reset":
             self.conversation.reset()
             client.send({"type": "conversation.reset", "request_id": request_id, "ok": True})
+        elif kind == "music.snapshot":
+            tracks = message.get("tracks", [])
+            if not isinstance(tracks, list):
+                tracks = []
+            clean_tracks = [
+                " ".join(str(title).split())[:160]
+                for title in tracks[:500]
+            ]
+            current_index = message.get("current_index", -1)
+            if type(current_index) is not int or not 0 <= current_index < len(clean_tracks):
+                current_index = -1
+            with self._music_lock:
+                self._music_snapshot = {
+                    "tracks": clean_tracks,
+                    "current_index": current_index,
+                    "is_playing": message.get("is_playing") is True,
+                    "volume": max(0.0, min(1.0, float(message.get("volume", 0.72)))),
+                    "repeat_mode": str(message.get("repeat_mode", "Sequential"))[:32],
+                    "position_seconds": max(0.0, float(message.get("position_seconds", 0.0))),
+                    "duration_seconds": max(0.0, float(message.get("duration_seconds", 0.0))),
+                }
+                self.conversation.shared_life.observe_music(self._music_snapshot)
         elif kind == "core.shutdown":
             client.send({"type": "core.shutdown", "request_id": request_id, "ok": True})
             self.stop_event.set()
         elif kind == "chat.send":
             text = str(message.get("text", ""))
+            command_text = str(message.get("command_text", text))
             if not self._chat_lock.acquire(blocking=False):
                 client.send({"type": "chat.error", "request_id": request_id, "message": "未名子正在回复上一条消息"})
                 return
-            proactive_context, prepared_response = self._proactive_chat_material(text)
+            with self._music_lock:
+                music_snapshot = deepcopy(self._music_snapshot)
+            music_command, music_response = self._music_chat_material(command_text, music_snapshot)
+            if music_response:
+                proactive_context, prepared_response = "", music_response
+                if music_command:
+                    self.server.broadcast({
+                        "type": "music.command",
+                        "request_id": request_id,
+                        "command": music_command,
+                    })
+            else:
+                proactive_context, prepared_response = self._proactive_chat_material(text)
             self.proactive.observe_owner_message(text)
             threading.Thread(
                 target=self._chat,
@@ -1896,6 +2035,7 @@ class DesktopCore:
                 "queued": autonomy["queued_count"],
                 "drafts": autonomy["draft_count"],
             },
+            "music": self._music_status(),
         }
 
     def _advance_autonomy(self, now: float | None = None) -> None:
@@ -1935,11 +2075,18 @@ class DesktopCore:
             memories = self.conversation.memory.list_memories(
                 subject_id=self.conversation.owner_id, status="active", limit=100
             )
-            self.proactive.sync_open_loops(memories, now=now)
+            states = self.conversation.memory.open_loop_states(
+                subject_id=self.conversation.owner_id,
+                memory_ids=self.proactive.tracked_memory_ids(),
+            )
+            self.proactive.sync_open_loops(memories, now=now, source_states=states)
         except (OSError, RuntimeError, ValueError):
             pass
 
     def _deliver_proactive(self, client: PipeClient, candidate: dict[str, Any]) -> None:
+        if self.conversation.shared_life.quiet:
+            self.proactive.mark_delivery(str(candidate.get("id", "")), "held_quiet")
+            return
         delivered = candidate
         source = "template"
         prompt_tokens = 0
@@ -1996,6 +2143,9 @@ class DesktopCore:
                 delivered = self.proactive.apply_styled_message(
                     str(candidate.get("id", "")), str(candidate.get("message", "")), source="api_fallback"
                 ) or candidate
+        if self.conversation.shared_life.quiet:
+            self.proactive.mark_delivery(str(candidate.get("id", "")), "held_quiet")
+            return
         if client.send({"type": "proactive.prompt", "candidate": delivered}):
             self.proactive.mark_delivery(str(delivered.get("id", "")), "sent")
 
@@ -2322,6 +2472,165 @@ class DesktopCore:
         except OSError:
             pass
 
+    def _music_status(self) -> dict[str, Any]:
+        with self._music_lock:
+            snapshot = deepcopy(self._music_snapshot)
+        tracks = snapshot.get("tracks", [])
+        index = int(snapshot.get("current_index", -1))
+        current = tracks[index] if isinstance(tracks, list) and 0 <= index < len(tracks) else ""
+        return {
+            "track_count": len(tracks) if isinstance(tracks, list) else 0,
+            "current_title": str(current),
+            "is_playing": bool(snapshot.get("is_playing", False)),
+            "volume": float(snapshot.get("volume", 0.72)),
+            "repeat_mode": str(snapshot.get("repeat_mode", "Sequential")),
+        }
+
+    @staticmethod
+    def _music_chat_material(
+        text: str,
+        snapshot: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        clean = " ".join(str(text or "").split()).strip()
+        if not clean or len(clean) > 180:
+            return None, ""
+        compact = re.sub(r"\s+", "", clean).strip("。！!？?，,；;～~")
+        state = snapshot if isinstance(snapshot, dict) else {}
+        raw_tracks = state.get("tracks", [])
+        tracks = [str(item).strip() for item in raw_tracks if str(item).strip()] if isinstance(raw_tracks, list) else []
+        index = int(state.get("current_index", -1))
+        current = tracks[index] if 0 <= index < len(tracks) else ""
+        is_playing = bool(state.get("is_playing", False))
+        volume = max(0.0, min(1.0, float(state.get("volume", 0.72))))
+
+        def empty_playlist() -> tuple[None, str]:
+            return None, "主人，播放列表还是空的。先在音乐页添加歌曲或导入文件夹吧。"
+
+        if re.fullmatch(r"(?:现在|当前)?(?:在)?(?:播放|放)(?:的)?(?:是)?(?:哪首|什么)(?:歌|音乐)?", compact) \
+                or compact in {"音乐状态", "播放器状态", "现在什么歌", "这是什么歌", "现在放的什么歌"}:
+            if not current:
+                return None, "主人，现在还没有选中歌曲，播放列表也没有开始播放。"
+            state_text = "正在播放" if is_playing else "已经暂停在"
+            return None, f"主人，现在{state_text}《{current}》，音量是 {volume:.0%}。"
+
+        if re.fullmatch(r"(?:现在|当前)?(?:音乐)?(?:音量|声音)(?:是)?(?:多少|多大)", compact):
+            return None, f"主人，现在的音乐音量是 {volume:.0%}。"
+
+        if compact in {
+            "暂停", "暂停一下", "暂停音乐", "音乐暂停", "音乐暂停一下",
+            "暂停播放", "先暂停", "先暂停一下", "先暂停音乐", "停止音乐",
+        }:
+            if not tracks:
+                return empty_playlist()
+            return {"action": "pause"}, f"好，主人。已经把《{current}》暂停了。" if current else "好，主人，音乐已经暂停了。"
+
+        if compact in {"下一首", "下一曲", "播放下一首", "切到下一首", "换一首", "换首歌", "切歌"}:
+            if not tracks:
+                return empty_playlist()
+            return {"action": "next"}, "好呀主人，换到下一首。"
+
+        if compact in {"上一首", "上一曲", "播放上一首", "切到上一首", "回到上一首"}:
+            if not tracks:
+                return empty_playlist()
+            return {"action": "previous"}, "好的主人，回到上一首。"
+
+        repeat_modes = {
+            "单曲循环": ("RepeatOne", "单曲循环"),
+            "随机播放": ("Shuffle", "随机播放"),
+            "随机循环": ("Shuffle", "随机播放"),
+            "顺序播放": ("Sequential", "顺序播放"),
+        }
+        if compact in repeat_modes:
+            mode, label = repeat_modes[compact]
+            return {"action": "set_repeat", "mode": mode}, f"好，主人，已经切换成{label}。"
+
+        if compact in {"静音", "音乐静音", "把音乐静音"}:
+            return {"action": "set_volume", "value": 0.0}, "好的主人，音乐已经静音。"
+        if compact in {"取消静音", "恢复音量", "音乐恢复声音"}:
+            restored = 0.72 if volume < 0.05 else volume
+            return {"action": "set_volume", "value": restored}, f"好，主人，音乐音量恢复到 {restored:.0%}。"
+
+        volume_match = re.fullmatch(
+            r"(?:把)?(?:音乐)?(?:音量|声音)(?:调到|设为|设置为)?(\d{1,3})(?:%|％)?",
+            compact,
+        )
+        if volume_match:
+            target = max(0, min(100, int(volume_match.group(1)))) / 100
+            return {"action": "set_volume", "value": target}, f"好的主人，音乐音量调到 {target:.0%}。"
+        if compact in {
+            "音量大一点", "声音大一点", "大声一点", "音乐大声一点",
+            "调大音量", "音量调大", "声音调大一点", "把音量调大一点",
+        }:
+            target = round(min(1.0, volume + 0.1), 2)
+            return {"action": "set_volume", "value": target}, f"好，主人，音乐音量调到 {target:.0%}。"
+        if compact in {
+            "音量小一点", "声音小一点", "小声一点", "音乐小声一点",
+            "调小音量", "音量调小", "声音调小一点", "把音量调小一点",
+        }:
+            target = round(max(0.0, volume - 0.1), 2)
+            return {"action": "set_volume", "value": target}, f"好，主人，音乐音量调到 {target:.0%}。"
+
+        index_match = re.fullmatch(
+            r"(?:播放|放|切到)(?:第)?([0-9一二两三四五六七八九十]+)首(?:歌|音乐)?",
+            compact,
+        )
+        if index_match:
+            requested = DesktopCore._parse_music_number(index_match.group(1))
+            if requested is None or requested < 1 or requested > len(tracks):
+                return None, f"主人，播放列表现在只有 {len(tracks)} 首，找不到第 {requested or '?'} 首。"
+            title = tracks[requested - 1]
+            return {"action": "play_index", "index": requested - 1}, f"好呀主人，现在播放《{title}》。"
+
+        query_source = clean.strip("。！!？?，,；;～~")
+        quoted = re.fullmatch(
+            r"(?:请)?(?:播放|放)(?:一下)?\s*[《“\"](.+?)[》”\"](?:这首歌)?(?:吧|好吗)?",
+            query_source,
+        )
+        unquoted = re.fullmatch(
+            r"(?:请)?(?:播放|放)(?:一下)?\s*(.+?)(?:这首歌|这首|吧|好吗)?",
+            query_source,
+        )
+        query = (quoted or unquoted).group(1).strip() if (quoted or unquoted) else ""
+        if query and query not in {"音乐", "首歌", "歌", "一下", "点音乐"}:
+            if not tracks:
+                return empty_playlist()
+            normalized_query = re.sub(r"\s+", "", query).casefold()
+            matches = [
+                (track_index, title)
+                for track_index, title in enumerate(tracks)
+                if normalized_query in re.sub(r"\s+", "", title).casefold()
+                or re.sub(r"\s+", "", title).casefold() in normalized_query
+            ]
+            if not matches:
+                return None, f"主人，播放列表里没有找到《{query}》。可以先把它添加到音乐页。"
+            track_index, title = min(matches, key=lambda item: abs(len(item[1]) - len(query)))
+            return {"action": "play_index", "index": track_index}, f"找到啦主人，现在播放《{title}》。"
+
+        if compact in {
+            "播放", "播放音乐", "放音乐", "放点音乐", "来点音乐", "放首歌",
+            "继续播放", "继续放", "继续放音乐", "开始播放",
+        }:
+            if not tracks:
+                return empty_playlist()
+            title = current or tracks[0]
+            return {"action": "play"}, f"好呀主人，继续播放《{title}》。"
+        return None, ""
+
+    @staticmethod
+    def _parse_music_number(value: str) -> int | None:
+        if value.isdigit():
+            return int(value)
+        digits = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+                  "六": 6, "七": 7, "八": 8, "九": 9}
+        if value == "十":
+            return 10
+        if "十" in value:
+            left, right = value.split("十", 1)
+            tens = digits.get(left, 1) if left else 1
+            ones = digits.get(right, 0) if right else 0
+            return tens * 10 + ones
+        return digits.get(value)
+
     def _proactive_chat_material(self, text: str) -> tuple[str, str]:
         reference = self.proactive.conversation_reference(text)
         if not reference:
@@ -2445,6 +2754,7 @@ class DesktopCore:
                 emit,
                 external_context=proactive_context,
                 prepared_response=prepared_response,
+                event_id=request_id,
             )
             client.send({"type": "chat.done", "request_id": request_id})
         except Exception as exc:

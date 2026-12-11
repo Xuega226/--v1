@@ -11,6 +11,8 @@ import time
 import uuid
 from typing import Any
 
+from atomic_io import atomic_write_json
+
 
 _DISTRESS_RE = re.compile(r"难过|伤心|想哭|崩溃|焦虑|害怕|紧张|不舒服|生病|失眠|好累|累死|撑不住")
 _CELEBRATE_RE = re.compile(r"成功了|通过了|赢了|录取了|上岸了|做完了|完成了|太好了|生日|开心")
@@ -83,6 +85,7 @@ class BehaviorPlanner:
         surface: str,
         text: str,
         is_owner: bool,
+        prefer_kaomoji: bool = False,
         direct: bool = True,
         proactive: bool = False,
         attention_score: int = 100,
@@ -140,6 +143,7 @@ class BehaviorPlanner:
             surface=surface,
             is_owner=is_owner,
             intent=intent,
+            prefer_kaomoji=prefer_kaomoji,
         )
         expression_rule = self._expression_rule(expression)
 
@@ -443,7 +447,7 @@ class BehaviorPlanner:
                     "可以更自然地撒娇并带一点害羞反应；较常称‘主人’，但不要句句重复；"
                     "只有在私聊且确实脆弱、依赖或深度撒娇的语境里，才可偶尔称‘爸爸’，不能硬塞；"
                     "完成当前核心后可顺势多接一句相关想法或一个轻巧追问；"
-                    "可使用一个自然的‘喵’或颜文字，也可描写一次耳朵、尾巴的小动作，避免堆叠成模板。"
+                    "可使用一个自然的‘喵’或颜文字（允许自然堆叠），也可描写一次耳朵、尾巴的小动作，避免堆叠成模板。"
                     f"{jealousy_style}"
                 )
             return "活泼", (
@@ -472,6 +476,7 @@ class BehaviorPlanner:
         surface: str,
         is_owner: bool,
         intent: str,
+        prefer_kaomoji: bool = False,
     ) -> str:
         """Choose a local, persisted expression beat without another model call.
 
@@ -486,6 +491,16 @@ class BehaviorPlanner:
 
         if mode == "cautious":
             cycle = ["plain", "meow", "plain", "gesture"]
+        elif prefer_kaomoji:
+            if private_owner:
+                if technical or serious:
+                    cycle = ["kaomoji", "meow", "kaomoji", "plain", "kaomoji", "plain"]
+                else:
+                    cycle = ["kaomoji", "kaomoji", "meow", "kaomoji", "kaomoji"]
+            elif technical or serious:
+                cycle = ["kaomoji", "meow", "kaomoji", "plain", "kaomoji", "plain"]
+            else:
+                cycle = ["kaomoji", "kaomoji", "meow", "plain", "kaomoji", "plain"]
         elif not private_owner:
             cycle = ["plain", "meow", "plain", "gesture", "plain", "kaomoji"]
         elif technical:
@@ -511,8 +526,9 @@ class BehaviorPlanner:
     def _expression_rule(expression: str) -> str:
         return {
             "kaomoji": (
-                "本轮在正文中自然使用恰好一个简单颜文字，例如 (｡･ω･｡)、(*´▽`*) 或 >_<；"
-                "最多一个，不再堆叠第二个颜文字。"
+                "本轮在正文中自然使用颜文字，可以堆叠：情绪明显时连用两三个不同类型的简单颜文字"
+                "（例如 (*´▽`*)ﾉ♡ 或 (｡･ω･｡)ゞ ），同一句或相邻短句连放也可以，通常不超过三个；"
+                "同一轮不要重复同一个颜文字，也不要整段每个短句都挂一个。"
             ),
             "meow": "本轮自然使用一次“喵”，不使用颜文字；不要机械套用与上一条相同的句尾。",
             "gesture": (
@@ -618,10 +634,7 @@ class BehaviorPlanner:
 
     def _save(self):
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        temp_path = self.path + ".tmp"
-        with open(temp_path, "w", encoding="utf-8") as file:
-            json.dump(self._state, file, ensure_ascii=False, indent=2)
-        os.replace(temp_path, self.path)
+        atomic_write_json(self.path, self._state, indent=2)
 
     @staticmethod
     def _local_date(timestamp: float) -> tuple[int, int, int]:

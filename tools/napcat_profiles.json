@@ -1,0 +1,23 @@
+{
+  "_comment": "每个 profile 描述一种 NapCat 启动方式。改这里，守护/控制台/CLI 一起跟着变，不要再把路径写死在脚本里。",
+  "defaultProfile": "bootmain",
+  "_note": "bootmain 的 config 目录当前是只读的（NapCat 以提升权限运行），所以自动登录只能靠启动参数 -q <账号>（守护/控制台会自动带上，账号从该 home 里唯一的 napcat_<号>.json 推出）。要改它的配置请用 NapCat WebUI 或管理员权限。",
+  "profiles": {
+    "shell": {
+      "label": "NapCat.Shell（launcher-user.bat，QQ 从注册表解析）",
+      "launcher": "F:\\NapCat.Shell\\launcher-user.bat",
+      "launcherDir": "F:\\NapCat.Shell",
+      "configRoot": "F:\\NapCat.Shell",
+      "qqExe": "C:\\Program Files\\Tencent\\QQNT\\QQ.exe"
+    },
+    "bootmain": {
+      "_verified": "2026-09-14 verified: this is the home the running NapCat uses (loadNapCat.js + cache\\qrcode.png written at launch), so the console's QR path points here too.",
+      "requiresElevation": true,
+      "label": "bootmain（napcat.bat + 便携 QQ，本机验证可用的那条路）",
+      "launcher": "F:\\bootmain\\napcat.bat",
+      "launcherDir": "F:\\bootmain",
+      "configRoot": "F:\\bootmain\\versions\\9.9.26-44498\\resources\\app\\napcat",
+      "qqExe": "F:\\bootmain\\QQ.exe"
+    }
+  }
+}

@@ -1,3 +1,4 @@
+import itertools
 import os
 import tempfile
 import unittest
@@ -170,6 +171,79 @@ class BehaviorPlannerTests(unittest.TestCase):
         expressions = [plan.expression for plan in plans]
         self.assertEqual(expressions.count("kaomoji"), 2)
         self.assertEqual(expressions.count("kaomoji") / len(expressions), 1 / 6)
+
+    def test_desktop_cycle_favours_kaomoji_without_forcing_every_reply(self):
+        plans = [
+            self.planner.plan_response(
+                surface="private",
+                text="未名子今天也陪陪我",
+                is_owner=True,
+                prefer_kaomoji=True,
+                now=1000 + index,
+            )
+            for index in range(10)
+        ]
+        expressions = [plan.expression for plan in plans]
+        self.assertEqual(
+            expressions,
+            ["kaomoji", "kaomoji", "meow", "kaomoji", "kaomoji"] * 2,
+        )
+        self.assertEqual(expressions.count("kaomoji"), 8)
+
+    def test_desktop_cycle_keeps_kaomoji_moderate_on_technical_replies(self):
+        plans = [
+            self.planner.plan_response(
+                surface="private",
+                text="这个错误应该怎么修？",
+                is_owner=True,
+                prefer_kaomoji=True,
+                now=1000 + index,
+            )
+            for index in range(12)
+        ]
+        expressions = [plan.expression for plan in plans]
+        self.assertEqual(
+            expressions,
+            ["kaomoji", "meow", "kaomoji", "plain", "kaomoji", "plain"] * 2,
+        )
+        self.assertEqual(expressions.count("kaomoji"), 6)
+
+    def test_qq_owner_group_cycle_prefers_kaomoji_without_flooding_the_group(self):
+        plans = [
+            self.planner.plan_response(
+                surface="group",
+                text="主人今天在忙什么呀",
+                is_owner=True,
+                prefer_kaomoji=True,
+                now=1000 + index,
+            )
+            for index in range(12)
+        ]
+        expressions = [plan.expression for plan in plans]
+        self.assertEqual(
+            expressions,
+            ["kaomoji", "meow", "kaomoji", "plain", "kaomoji", "plain"] * 2,
+        )
+        self.assertEqual(expressions.count("kaomoji"), 6)
+        self.assertEqual(expressions.count("kaomoji") / len(expressions), 1 / 2)
+
+    def test_qq_private_defaults_to_kaomoji_for_anyone(self):
+        plans = [
+            self.planner.plan_response(
+                surface="private",
+                text="在吗",
+                is_owner=False,
+                prefer_kaomoji=True,
+                now=1000 + index,
+            )
+            for index in range(12)
+        ]
+        expressions = [plan.expression for plan in plans]
+        self.assertEqual(
+            expressions,
+            ["kaomoji", "kaomoji", "meow", "plain", "kaomoji", "plain"] * 2,
+        )
+        self.assertGreater(expressions.count("kaomoji"), expressions.count("plain"))
 
     def test_expression_cycle_survives_restart(self):
         first = self.planner.plan_response(

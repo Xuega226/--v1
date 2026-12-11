@@ -13,6 +13,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
+using Brush = System.Windows.Media.Brush;
 
 namespace Unnameko.Desktop;
 
@@ -51,7 +52,17 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _mouthTimer = new() { Interval = TimeSpan.FromMilliseconds(135) };
     private readonly DispatcherTimer _idleGestureTimer = new() { Interval = TimeSpan.FromSeconds(9) };
     private readonly DispatcherTimer _presenceTimer = new() { Interval = TimeSpan.FromSeconds(60) };
+    private readonly DispatcherTimer _musicUiTimer = new() { Interval = TimeSpan.FromMilliseconds(33) };
+    private readonly DispatcherTimer _musicProgressTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
+    private readonly DispatcherTimer _chatFlushTimer = new(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(40) };
+    private ChatTranscriptBuffer? _transcript;
+    private bool _chatScrollPending;
+    private bool _visualActive;
+    private bool _musicPlaying;
+    private int _avatarDecodePixels;
+    private string _generatedImagePath = string.Empty;
     private readonly AvatarExpressionStateMachine _expressionState = new();
+    private readonly AvatarRuntime _avatarRuntime = AvatarRuntime.Create(CoreLauncher.FindProjectRoot());
     private readonly DesktopPerceptionService _perception = new();
     private readonly PerceptionPolicy _perceptionPolicy = new();
     private readonly Dictionary<string, TaskCompletionSource<string>> _directPerceptionRequests = [];
@@ -60,6 +71,12 @@ public partial class MainWindow : Window
     private readonly string _presentationStatePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "UnnamekoDesktop", "presentation.json");
+    private readonly MusicPlayerService _music = new(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "UnnamekoDesktop", "music.json"));
+    private bool _musicSeeking;
+    private bool _renderingMusicState;
+    private bool _musicUiReady;
     private nint _observationWindow;
     private DateTimeOffset _observationEndsAt;
     private DateTimeOffset _lastObservationContextAt;
@@ -297,11 +314,21 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        var headingBrush = new SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#668E76"));
+        headingBrush.Freeze();
+        _transcript = new ChatTranscriptBuffer(ChatText, headingBrush, (Brush)FindResource("InkBrush"));
+        _musicUiReady = true;
         _perceptionPolicy.SetTrustedApps("Code, devenv, notepad, explorer, WindowsTerminal, powershell, cmd");
         _perceptionPolicy.SetBlockedApps("1Password, Bitwarden, KeePass, KeePassXC, CredentialUIBroker");
         _pipe.ConnectionChanged += connected => Dispatcher.Invoke(() => SetConnected(connected));
         _pipe.MessageReceived += message => Dispatcher.Invoke(() => HandleMessage(message));
-        _windowTracker.Tick += (_, _) => TrackExternalWindow();
+        _avatarRuntime.StatusChanged += (active, message) => Dispatcher.BeginInvoke(() =>
+            ApplyAvatarBackendStatus(active, message));
+        _windowTracker.Tick += (_, _) =>
+        {
+            TrackExternalWindow();
+            if (_visualActive) UpdateAvatarLayout();
+        };
         _observationTimer.Tick += async (_, _) => await ObserveWindowTickAsync();
         _bubbleTimer.Tick += (_, _) => HidePetBubble();
         _toastTimer.Tick += (_, _) => HideToast();
@@ -318,9 +345,23 @@ public partial class MainWindow : Window
             ScheduleNextIdleGesture();
         };
         _presenceTimer.Tick += async (_, _) => await SendPresencePulseAsync();
+        _musicUiTimer.Tick += (_, _) => RenderMusicWaveformFrame();
+        _musicProgressTimer.Tick += (_, _) => RenderMusicPlaybackFrame();
+        _chatFlushTimer.Tick += (_, _) => FlushChatTokens();
+        _music.StateChanged += (_, _) => Dispatcher.BeginInvoke(() =>
+        {
+            RenderMusicState();
+            _ = SyncMusicSnapshotAsync();
+        });
         MouseMove += Window_DragMouseMove;
         MouseLeftButtonUp += Window_DragMouseLeftButtonUp;
         LostMouseCapture += Window_DragLostMouseCapture;
+        IsVisibleChanged += (_, _) => { UpdateAvatarLayout(); UpdateVisualActivity(); };
+        StateChanged += (_, _) => UpdateVisualActivity();
+        MusicWaveform.IsVisibleChanged += (_, _) => UpdateMusicTimers();
+        PetMusicWaveform.IsVisibleChanged += (_, _) => UpdateMusicTimers();
+        LocationChanged += (_, _) => UpdateAvatarLayout();
+        SizeChanged += (_, _) => UpdateAvatarLayout();
 
         _tray = new Forms.NotifyIcon
         {
@@ -332,6 +373,10 @@ public partial class MainWindow : Window
         showItem.Click += (_, _) => Dispatcher.Invoke(ShowFromTray);
         var petModeItem = new Forms.ToolStripMenuItem("切换桌宠 / 完整面板");
         petModeItem.Click += (_, _) => Dispatcher.Invoke(() => SetPetMode(!_petMode));
+        var playMusicItem = new Forms.ToolStripMenuItem("播放 / 暂停音乐");
+        playMusicItem.Click += (_, _) => Dispatcher.Invoke(_music.PlayPause);
+        var nextMusicItem = new Forms.ToolStripMenuItem("下一首");
+        nextMusicItem.Click += (_, _) => Dispatcher.Invoke(_music.Next);
         _pausePerceptionItem = new Forms.ToolStripMenuItem("暂停桌面感知");
         _pausePerceptionItem.Click += (_, _) => Dispatcher.Invoke(() => SetPerceptionPaused(!_perceptionPolicy.Paused));
         var exitItem = new Forms.ToolStripMenuItem("退出窗口（核心继续运行）");
@@ -339,6 +384,8 @@ public partial class MainWindow : Window
         _tray.ContextMenuStrip = new Forms.ContextMenuStrip();
         _tray.ContextMenuStrip.Items.Add(showItem);
         _tray.ContextMenuStrip.Items.Add(petModeItem);
+        _tray.ContextMenuStrip.Items.Add(playMusicItem);
+        _tray.ContextMenuStrip.Items.Add(nextMusicItem);
         _tray.ContextMenuStrip.Items.Add(_pausePerceptionItem);
         _tray.ContextMenuStrip.Items.Add(new Forms.ToolStripSeparator());
         _tray.ContextMenuStrip.Items.Add(exitItem);
@@ -351,14 +398,13 @@ public partial class MainWindow : Window
             RenderPerceptionPolicy();
             LoadAvatarFrames();
             ApplyAvatarFrame();
-            ScheduleNextBlink();
-            _blinkTimer.Start();
+            ApplyAvatarBackendStatus(false, _avatarRuntime.Status);
+            _ = _avatarRuntime.StartAsync();
             _ = _pipe.RunAsync();
             _windowTracker.Start();
-            StartPresenceAnimations();
-            ScheduleNextIdleGesture();
-            _idleGestureTimer.Start();
             _presenceTimer.Start();
+            RenderMusicState();
+            UpdateVisualActivity();
             UpdateNavigationState();
             UpdateWorkOverview();
             UpdatePerceptionSettingsSummary();
@@ -435,6 +481,9 @@ public partial class MainWindow : Window
 
     private void LoadAvatarFrames()
     {
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var pixels = DesktopImageLoader.AvatarPixels(Math.Max(dpi.DpiScaleX, dpi.DpiScaleY));
+        if (_avatarDecodePixels == pixels && _avatarFrames.Count > 0) return;
         string[] names =
         [
             "neutral.png", "happy.png", "shy.png", "worried.png", "sleepy.png",
@@ -442,14 +491,20 @@ public partial class MainWindow : Window
         ];
         foreach (var name in names)
         {
-            var bitmap = new BitmapImage();
-            bitmap.BeginInit();
-            bitmap.CacheOption = BitmapCacheOption.OnLoad;
-            bitmap.UriSource = new Uri($"pack://application:,,,/Assets/Expressions/{name}", UriKind.Absolute);
-            bitmap.EndInit();
-            bitmap.Freeze();
-            _avatarFrames[name] = bitmap;
+            _avatarFrames[name] = DesktopImageLoader.Load(
+                new Uri($"pack://application:,,,/Assets/Expressions/{name}", UriKind.Absolute), pixels);
         }
+        _avatarDecodePixels = pixels;
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        if (!IsLoaded) return;
+        LoadAvatarFrames();
+        ApplyAvatarFrame();
+        RestoreImagePreviews();
+        UpdateAvatarLayout();
     }
 
     private void ApplyAvatarFrame()
@@ -458,6 +513,34 @@ public partial class MainWindow : Window
         if (!_avatarFrames.TryGetValue(name, out var source)) return;
         if (!ReferenceEquals(AvatarImage.Source, source)) AvatarImage.Source = source;
         if (!ReferenceEquals(PetAvatarImage.Source, source)) PetAvatarImage.Source = source;
+        PublishAvatarState();
+    }
+
+    private void PublishAvatarState() => _avatarRuntime.SetExpressionState(
+        _expressionState.Expression,
+        _expressionState.IsBlinking,
+        _expressionState.IsSpeaking,
+        _expressionState.MouthFrame);
+
+    private void ApplyAvatarBackendStatus(bool active, string message)
+    {
+        // A native Live2D host owns its own transparent surface. Keep the bundled
+        // sprite loaded underneath so host failure can reveal it immediately.
+        AvatarImage.Opacity = active ? 0 : Math.Clamp(0.72 + _lastEnergy * 0.28, 0.72, 1.0);
+        PetAvatarImage.Opacity = active ? 0 : Math.Clamp(0.78 + _lastEnergy * 0.22, 0.78, 1.0);
+        if (SettingsAvatarSummaryText is not null)
+        {
+            SettingsAvatarSummaryText.Text = message;
+            SettingsAvatarSummaryText.Foreground = new SolidColorBrush((System.Windows.Media.Color)
+                System.Windows.Media.ColorConverter.ConvertFromString(active ? "#4D785B" : "#806F52"));
+        }
+        UpdateAvatarLayout();
+    }
+
+    private void UpdateAvatarLayout()
+    {
+        if (!IsLoaded) return;
+        _avatarRuntime.UpdateLayout(this, _petMode ? PetAvatarBorder : AvatarBorder, _petMode);
     }
 
     private void RequestExpression(AvatarExpression expression, double holdSeconds = 1.0, bool force = false)
@@ -470,7 +553,7 @@ public partial class MainWindow : Window
     {
         if (_expressionState.IsSpeaking) return;
         _expressionState.SetSpeaking(true);
-        _mouthTimer.Start();
+        if (_visualActive) _mouthTimer.Start();
         PlayReaction(ReactionCue.Speaking, false);
         ApplyAvatarFrame();
     }
@@ -485,10 +568,11 @@ public partial class MainWindow : Window
     private async void BlinkTimer_Tick(object? sender, EventArgs e)
     {
         _blinkTimer.Stop();
+        if (!_visualActive) return;
         _expressionState.SetBlinking(true);
         ApplyAvatarFrame();
         await Task.Delay(115);
-        if (_exitRequested) return;
+        if (_exitRequested || !_visualActive) return;
         _expressionState.SetBlinking(false);
         ApplyAvatarFrame();
         ScheduleNextBlink();
@@ -536,6 +620,7 @@ public partial class MainWindow : Window
             _ = RefreshProactiveAsync();
             _ = RefreshProjectsAsync();
             _ = RefreshAutonomyAsync();
+            _ = SyncMusicSnapshotAsync();
             _ = SendPresencePulseAsync();
             _ = _pipe.SendAsync(new { type = "workspace.info", request_id = Guid.NewGuid().ToString("N") });
         }
@@ -605,6 +690,10 @@ public partial class MainWindow : Window
                 AutonomyFeedbackText.Text = message.TryGetProperty("message", out var autonomyError)
                     ? autonomyError.GetString() ?? "自主操作失败" : "自主操作失败";
                 break;
+            case "music.command":
+                if (message.TryGetProperty("command", out var musicCommand))
+                    ExecuteMusicCommand(musicCommand);
+                break;
             case "project.plan_requested":
                 _pendingSourceProjectId = message.TryGetProperty("project_id", out var sourceProject)
                     ? sourceProject.GetString() ?? "" : "";
@@ -623,6 +712,8 @@ public partial class MainWindow : Window
                     ? projectError.GetString() ?? "项目操作失败" : "项目操作失败";
                 break;
             case "chat.started":
+                FlushChatTokens();
+                _transcript?.BeginReply();
                 _busy = true;
                 StopSpeakingAnimation();
                 RequestExpression(AvatarExpression.Focused, 1.2);
@@ -642,11 +733,13 @@ public partial class MainWindow : Window
                     StartSpeakingAnimation();
                     var token = content.GetString() ?? string.Empty;
                     _reply.Append(token);
-                    AppendChat(token, false);
+                    _transcript?.QueueToken(token);
+                    if (_visualActive) _chatFlushTimer.Start();
                     FeedBubbleToken(token);
                 }
                 break;
             case "chat.tool":
+                FlushChatTokens();
                 StopSpeakingAnimation();
                 RequestExpression(AvatarExpression.Focused, 2.0, true);
                 ActivityText.Text = "正在帮主人查找资料…";
@@ -654,7 +747,12 @@ public partial class MainWindow : Window
                 PlayReaction(ReactionCue.Tool);
                 ShowPetBubble("我去查一下，主人稍等我一小会儿喵。", false, BubbleKind.Tool);
                 break;
+            case "chat.image":
+                if (message.TryGetProperty("path", out var generatedImagePath))
+                    ShowGeneratedImage(generatedImagePath.GetString() ?? string.Empty);
+                break;
             case "chat.done":
+                FlushChatTokens();
                 _busy = false;
                 StopSpeakingAnimation();
                 FlushBubbleSentence();
@@ -681,6 +779,7 @@ public partial class MainWindow : Window
                 }
                 break;
             case "chat.error":
+                FlushChatTokens();
                 _busy = false;
                 StopSpeakingAnimation();
                 RequestExpression(AvatarExpression.Worried, 3.0, true);
@@ -928,7 +1027,6 @@ public partial class MainWindow : Window
                 ShowToast("截图识别完成，内容已加入本次上下文。", "#EFF8F1");
                 break;
         }
-        ChatScroller.ScrollToEnd();
     }
 
     private async Task RefreshTaskStateAsync()
@@ -1605,8 +1703,11 @@ public partial class MainWindow : Window
 
     private void UpdateAvatarState(double energy, bool working)
     {
-        AvatarImage.Opacity = Math.Clamp(0.72 + energy * 0.28, 0.72, 1.0);
-        PetAvatarImage.Opacity = Math.Clamp(0.78 + energy * 0.22, 0.78, 1.0);
+        if (!_avatarRuntime.IsLive2DActive)
+        {
+            AvatarImage.Opacity = Math.Clamp(0.72 + energy * 0.28, 0.72, 1.0);
+            PetAvatarImage.Opacity = Math.Clamp(0.78 + energy * 0.22, 0.78, 1.0);
+        }
         AvatarBorder.BorderBrush = new SolidColorBrush((System.Windows.Media.Color)
             System.Windows.Media.ColorConverter.ConvertFromString(working ? "#9DBB78" : "#5078A98C"));
         PetAvatarBorder.BorderBrush = AvatarBorder.BorderBrush;
@@ -1628,10 +1729,9 @@ public partial class MainWindow : Window
             RepeatBehavior = RepeatBehavior.Forever,
             EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
         };
-        AvatarScale.BeginAnimation(ScaleTransform.ScaleXProperty, breathe);
-        AvatarScale.BeginAnimation(ScaleTransform.ScaleYProperty, breathe);
-        PetAvatarScale.BeginAnimation(ScaleTransform.ScaleXProperty, breathe);
-        PetAvatarScale.BeginAnimation(ScaleTransform.ScaleYProperty, breathe);
+        var scale = _petMode ? PetAvatarScale : AvatarScale;
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty, breathe);
+        scale.BeginAnimation(ScaleTransform.ScaleYProperty, breathe);
 
         var floating = new DoubleAnimation(-2.2, 2.2, TimeSpan.FromSeconds(3.4))
         {
@@ -1639,8 +1739,70 @@ public partial class MainWindow : Window
             RepeatBehavior = RepeatBehavior.Forever,
             EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
         };
-        AvatarFloat.BeginAnimation(TranslateTransform.YProperty, floating);
-        PetAvatarFloat.BeginAnimation(TranslateTransform.YProperty, floating);
+        (_petMode ? PetAvatarFloat : AvatarFloat).BeginAnimation(TranslateTransform.YProperty, floating);
+    }
+
+    private void StopPresenceAnimations()
+    {
+        foreach (var scale in new[] { AvatarScale, PetAvatarScale })
+        {
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            scale.ScaleX = scale.ScaleY = 1;
+        }
+        foreach (var offset in new[] { AvatarFloat, PetAvatarFloat })
+        {
+            offset.BeginAnimation(TranslateTransform.YProperty, null);
+            offset.Y = 0;
+        }
+        ActivityRingRotation.BeginAnimation(RotateTransform.AngleProperty, null);
+        PetBusyRingRotation.BeginAnimation(RotateTransform.AngleProperty, null);
+    }
+
+    private void UpdateVisualActivity()
+    {
+        if (!IsLoaded) return;
+        var active = DesktopRenderPolicy.For(IsVisible, WindowState == WindowState.Minimized,
+                                               _musicPlaying, false).Animate && !_exitRequested;
+        if (_visualActive != active)
+        {
+            _visualActive = active;
+            if (active)
+            {
+                _expressionState.SetBlinking(false);
+                ApplyAvatarFrame();
+                ScheduleNextBlink();
+                _blinkTimer.Start();
+                ScheduleNextIdleGesture();
+                _idleGestureTimer.Start();
+                if (_expressionState.IsSpeaking) _mouthTimer.Start();
+                StartPresenceAnimations();
+                SetWorkingVisual(_busy || _lastActiveTasks > 0);
+                RestoreImagePreviews();
+                FlushChatTokens();
+                RenderMusicPlaybackFrame();
+            }
+            else
+            {
+                _blinkTimer.Stop();
+                _mouthTimer.Stop();
+                _idleGestureTimer.Stop();
+                _chatFlushTimer.Stop();
+                StopPresenceAnimations();
+                GeneratedImagePreview.Source = null;
+                PresentationPreviewImage.Source = null;
+            }
+        }
+        UpdateMusicTimers();
+    }
+
+    private void UpdateMusicTimers()
+    {
+        if (!_musicUiReady || !IsLoaded) return;
+        var policy = DesktopRenderPolicy.For(_visualActive, WindowState == WindowState.Minimized, _musicPlaying,
+                                              MusicWaveform.IsVisible || PetMusicWaveform.IsVisible);
+        if (policy.Waveform) _musicUiTimer.Start(); else _musicUiTimer.Stop();
+        if (policy.Progress) _musicProgressTimer.Start(); else _musicProgressTimer.Stop();
     }
 
     private void ScheduleNextIdleGesture()
@@ -1746,6 +1908,8 @@ public partial class MainWindow : Window
 
     private async void PlayReaction(ReactionCue cue, bool showEmote = true)
     {
+        if (!_visualActive) return;
+        _avatarRuntime.NotifyReaction(cue.ToString());
         var generation = ++_reactionGeneration;
         ClearReactionAnimations();
         var duration = cue switch
@@ -1841,14 +2005,15 @@ public partial class MainWindow : Window
 
     private void SetWorkingVisual(bool working)
     {
+        _avatarRuntime.SetActivity(_lastEnergy, working);
         BusyIndicator.Visibility = working ? Visibility.Visible : Visibility.Collapsed;
         ActivityRing.Visibility = working ? Visibility.Visible : Visibility.Collapsed;
         PetBusyRing.Visibility = working ? Visibility.Visible : Visibility.Collapsed;
-        var rotation = working
+        var rotation = working && _visualActive
             ? new DoubleAnimation(0, 360, TimeSpan.FromSeconds(4.2)) { RepeatBehavior = RepeatBehavior.Forever }
             : null;
-        ActivityRingRotation.BeginAnimation(RotateTransform.AngleProperty, rotation);
-        PetBusyRingRotation.BeginAnimation(RotateTransform.AngleProperty, rotation);
+        ActivityRingRotation.BeginAnimation(RotateTransform.AngleProperty, _petMode ? null : rotation);
+        PetBusyRingRotation.BeginAnimation(RotateTransform.AngleProperty, _petMode ? rotation : null);
     }
 
     private void ApplyMoodVisual(string mood)
@@ -2430,12 +2595,9 @@ public partial class MainWindow : Window
         _presentationPreviewIndex = Math.Clamp(_presentationPreviewIndex, 0, _presentationPreviewFiles.Count - 1);
         try
         {
-            var bitmap = new BitmapImage();
-            bitmap.BeginInit();
-            bitmap.CacheOption = BitmapCacheOption.OnLoad;
-            bitmap.UriSource = new Uri(_presentationPreviewFiles[_presentationPreviewIndex], UriKind.Absolute);
-            bitmap.EndInit();
-            bitmap.Freeze();
+            var dpi = VisualTreeHelper.GetDpi(this);
+            var bitmap = DesktopImageLoader.Preview(_presentationPreviewFiles[_presentationPreviewIndex],
+                (int)Math.Ceiling(360 * dpi.DpiScaleX), (int)Math.Ceiling(145 * dpi.DpiScaleY));
             PresentationPreviewImage.Source = bitmap;
             PresentationPreviewPageText.Text = $"第 {_presentationPreviewIndex + 1} / {_presentationPreviewFiles.Count} 页";
         }
@@ -2533,6 +2695,7 @@ public partial class MainWindow : Window
                 type = "chat.send",
                 request_id = Guid.NewGuid().ToString("N"),
                 text = deliveredText,
+                command_text = text,
             });
             if (_perceptionPolicy.SendSummariesToModel) ClearPerceptionContext();
         }
@@ -2623,13 +2786,72 @@ public partial class MainWindow : Window
 
     private void AppendChat(string text, bool heading)
     {
-        ChatText.Inlines.Add(new System.Windows.Documents.Run(text)
+        _transcript?.Append(text, heading);
+        RequestChatScroll();
+    }
+
+    private void RequestChatScroll()
+    {
+        if (ChatScroller.ScrollableHeight - ChatScroller.VerticalOffset > 40) return;
+        _chatScrollPending = true;
+        if (_visualActive) _chatFlushTimer.Start();
+    }
+
+    private void FlushChatTokens()
+    {
+        if (_transcript?.Flush() == true) RequestChatScroll();
+        if (_visualActive && _chatScrollPending)
         {
-            FontWeight = heading ? FontWeights.SemiBold : FontWeights.Normal,
-            Foreground = heading
-                ? new SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#668E76"))
-                : (System.Windows.Media.Brush)FindResource("InkBrush"),
-        });
+            ChatScroller.ScrollToEnd();
+            _chatScrollPending = false;
+        }
+        if (_transcript?.HasPending != true && !_chatScrollPending) _chatFlushTimer.Stop();
+    }
+
+    private void RestoreImagePreviews()
+    {
+        if (!_visualActive || _petMode) return;
+        if (PresentationApprovalPreview.Visibility == Visibility.Visible) RenderPresentationPreviewPage();
+        if (!string.IsNullOrEmpty(_generatedImagePath) && File.Exists(_generatedImagePath))
+        {
+            try
+            {
+                var dpi = VisualTreeHelper.GetDpi(this);
+                GeneratedImagePreview.Source = DesktopImageLoader.Preview(_generatedImagePath,
+                    (int)Math.Ceiling(390 * dpi.DpiScaleX), (int)Math.Ceiling(310 * dpi.DpiScaleY));
+            }
+            catch (Exception ex)
+            {
+                GeneratedImagePreview.Source = null;
+                GeneratedImageCaption.Text = $"预览加载失败：{ex.Message}";
+            }
+        }
+    }
+
+    private void ShowGeneratedImage(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            ShowToast("生成图片文件没有找到。", "#FFF0EC");
+            return;
+        }
+        try
+        {
+            _generatedImagePath = path;
+            var dpi = VisualTreeHelper.GetDpi(this);
+            GeneratedImagePreview.Source = DesktopImageLoader.Preview(path,
+                (int)Math.Ceiling(390 * dpi.DpiScaleX), (int)Math.Ceiling(310 * dpi.DpiScaleY));
+            GeneratedImageCaption.Text = $"Z-Image · {Path.GetFileName(path)}";
+            GeneratedImageCard.Visibility = Visibility.Visible;
+            SetPetMode(false);
+            MainTabs.SelectedIndex = 0;
+            ChatScroller.ScrollToEnd();
+            ShowToast("图片已经生成并显示在对话里。", "#EEF8F1");
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"图片预览失败：{ex.Message}", "#FFF0EC");
+        }
     }
 
     private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -2887,8 +3109,18 @@ public partial class MainWindow : Window
         if (enabled) CloseSettingsDrawer();
         FullPanelRoot.Visibility = enabled ? Visibility.Collapsed : Visibility.Visible;
         PetModeRoot.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+        StopPresenceAnimations();
+        if (_visualActive) StartPresenceAnimations();
+        SetWorkingVisual(_busy || _lastActiveTasks > 0);
+        if (enabled)
+        {
+            GeneratedImagePreview.Source = null;
+            PresentationPreviewImage.Source = null;
+        }
+        else RestoreImagePreviews();
+        UpdateMusicTimers();
         Width = enabled ? 300 : 460;
-        Height = enabled ? 430 : 720;
+        Height = enabled ? 500 : 720;
         var area = SystemParameters.WorkArea;
         Left = Math.Clamp(anchorRight - Width, area.Left, Math.Max(area.Left, area.Right - Width));
         Top = Math.Clamp(anchorBottom - Height, area.Top, Math.Max(area.Top, area.Bottom - Height));
@@ -2903,6 +3135,7 @@ public partial class MainWindow : Window
             InputBox.Focus();
         }
         if (save) SavePresentationState();
+        UpdateAvatarLayout();
     }
 
     private void TogglePetModeButton_Click(object sender, RoutedEventArgs e) => SetPetMode(!_petMode);
@@ -2923,10 +3156,14 @@ public partial class MainWindow : Window
 
     private void MemoryNavButton_Click(object sender, RoutedEventArgs e) => NavigateToSection(3);
 
+    private void MusicNavButton_Click(object sender, RoutedEventArgs e) => NavigateToSection(7);
+
     private void MainTabs_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
         if (!IsLoaded || !ReferenceEquals(e.Source, MainTabs)) return;
         UpdateNavigationState();
+        UpdateMusicTimers();
+        if (_visualActive) RenderMusicPlaybackFrame();
     }
 
     private void UpdateNavigationState()
@@ -2936,6 +3173,7 @@ public partial class MainWindow : Window
         ApplyNavigationButtonState(CompanionNavButton, index == 0);
         ApplyNavigationButtonState(WorkNavButton, index is 1 or 2 or 5);
         ApplyNavigationButtonState(MemoryNavButton, index == 3);
+        ApplyNavigationButtonState(MusicNavButton, index == 7);
         ApplyNavigationButtonState(SettingsNavButton, index is 4 or 6 || SettingsDrawer.Visibility == Visibility.Visible);
         NavigationContextText.Text = index switch
         {
@@ -2943,6 +3181,7 @@ public partial class MainWindow : Window
             4 => "设置详情 · 主动陪伴",
             5 => "工作详情 · 自主草稿与依据",
             6 => "设置详情 · 桌面感知",
+            7 => "陪伴详情 · 本地音乐与音量波形",
             _ => string.Empty,
         };
     }
@@ -4359,8 +4598,239 @@ public partial class MainWindow : Window
         PerceptionFeedbackText.Text = "待发送上下文已经清除。";
     }
 
-    private async void InputBox_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    private async Task SyncMusicSnapshotAsync()
     {
+        if (!_connected) return;
+        var snapshot = _music.Snapshot();
+        try
+        {
+            await _pipe.SendAsync(new
+            {
+                type = "music.snapshot",
+                request_id = Guid.NewGuid().ToString("N"),
+                tracks = snapshot.Tracks.Select(track => track.Title).ToArray(),
+                current_index = snapshot.CurrentIndex,
+                is_playing = snapshot.IsPlaying,
+                volume = snapshot.Volume,
+                repeat_mode = snapshot.RepeatMode.ToString(),
+                position_seconds = snapshot.Position.TotalSeconds,
+                duration_seconds = snapshot.Duration.TotalSeconds,
+            });
+        }
+        catch
+        {
+            // 下一次重连或音乐状态变化时会重新同步。
+        }
+    }
+
+    private void ExecuteMusicCommand(JsonElement command)
+    {
+        if (!command.TryGetProperty("action", out var actionElement)) return;
+        var action = actionElement.GetString() ?? string.Empty;
+        try
+        {
+            switch (action)
+            {
+                case "play":
+                    _music.Play();
+                    break;
+                case "pause":
+                    _music.Pause();
+                    break;
+                case "next":
+                    _music.Next();
+                    break;
+                case "previous":
+                    _music.Previous();
+                    break;
+                case "play_index":
+                    if (command.TryGetProperty("index", out var indexElement))
+                        _music.SelectAndPlay(indexElement.GetInt32());
+                    break;
+                case "set_volume":
+                    if (command.TryGetProperty("value", out var volumeElement))
+                        _music.SetVolume((float)volumeElement.GetDouble());
+                    break;
+                case "set_repeat":
+                    var modeText = command.TryGetProperty("mode", out var modeElement)
+                        ? modeElement.GetString() : null;
+                    if (Enum.TryParse<MusicRepeatMode>(modeText, out var mode))
+                        _music.SetRepeatMode(mode);
+                    break;
+                default:
+                    return;
+            }
+            var snapshot = _music.Snapshot();
+            if (!string.IsNullOrWhiteSpace(snapshot.Error))
+            {
+                MusicFeedbackText.Text = snapshot.Error;
+                ShowToast(snapshot.Error, "#FFF0EC");
+                return;
+            }
+            RequestExpression(AvatarExpression.Happy, 1.6, true);
+            var title = snapshot.CurrentTrack?.Title;
+            MusicFeedbackText.Text = string.IsNullOrWhiteSpace(title)
+                ? "音乐控制指令已经执行。"
+                : $"当前歌曲：{title} · 音量 {snapshot.Volume:P0}";
+        }
+        catch (Exception ex)
+        {
+            MusicFeedbackText.Text = $"音乐控制失败：{ex.Message}";
+            ShowToast(MusicFeedbackText.Text, "#FFF0EC");
+        }
+    }
+
+    private void RenderMusicState()
+    {
+        if (!_musicUiReady || MusicPlaylistListBox is null) return;
+        var snapshot = _music.Snapshot();
+        _musicPlaying = snapshot.IsPlaying;
+        _renderingMusicState = true;
+        try
+        {
+            var selectedPath = (MusicPlaylistListBox.SelectedItem as MusicTrack)?.Path;
+            MusicPlaylistListBox.ItemsSource = snapshot.Tracks;
+            MusicPlaylistListBox.SelectedItem = snapshot.Tracks.FirstOrDefault(track =>
+                string.Equals(track.Path, selectedPath, StringComparison.OrdinalIgnoreCase))
+                ?? snapshot.CurrentTrack;
+            MusicVolumeSlider.Value = snapshot.Volume;
+            SelectComboItemByTag(MusicRepeatModeBox, snapshot.RepeatMode.ToString());
+            MusicNowPlayingText.Text = snapshot.CurrentTrack?.Title ?? "还没有添加歌曲";
+            PetMusicTitleText.Text = snapshot.CurrentTrack?.Title ?? "未选择歌曲";
+            MusicPlayPauseButton.Content = snapshot.IsPlaying ? "⏸" : "▶";
+            PetMusicPlayPauseButton.Content = snapshot.IsPlaying ? "⏸" : "▶";
+            PetMusicCard.Visibility = snapshot.Tracks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            MusicFeedbackText.Text = !string.IsNullOrWhiteSpace(snapshot.Error)
+                ? snapshot.Error
+                : snapshot.Tracks.Count == 0
+                    ? "添加本地音乐后就可以开始播放。"
+                    : $"播放列表共 {snapshot.Tracks.Count} 首 · 音量 {snapshot.Volume:P0}";
+        }
+        finally
+        {
+            _renderingMusicState = false;
+        }
+        RenderMusicPlaybackFrame();
+        UpdateMusicTimers();
+    }
+
+    private void RenderMusicWaveformFrame()
+    {
+        if (!_visualActive || !_musicPlaying) return;
+        var mainVisible = MusicWaveform.IsVisible;
+        var petVisible = PetMusicWaveform.IsVisible;
+        if (!mainVisible && !petVisible) return;
+        var waveform = _music.WaveformSnapshot();
+        if (mainVisible) MusicWaveform.UpdateSamples(waveform, true);
+        if (petVisible) PetMusicWaveform.UpdateSamples(waveform, true);
+    }
+
+    private void RenderMusicPlaybackFrame()
+    {
+        if (!_musicUiReady || !_visualActive || MusicWaveform is null) return;
+        if (!MusicWaveform.IsVisible && !PetMusicWaveform.IsVisible) return;
+        var snapshot = _music.Snapshot();
+        if (!snapshot.IsPlaying)
+        {
+            if (MusicWaveform.IsVisible) MusicWaveform.UpdateSamples([], false);
+            if (PetMusicWaveform.IsVisible) PetMusicWaveform.UpdateSamples([], false);
+        }
+        if (!_musicSeeking)
+        {
+            MusicPositionSlider.Maximum = Math.Max(1, snapshot.Duration.TotalSeconds);
+            MusicPositionSlider.Value = Math.Clamp(
+                snapshot.Position.TotalSeconds, 0, MusicPositionSlider.Maximum);
+        }
+        MusicTimeText.Text = $"{FormatMusicTime(snapshot.Position)} / {FormatMusicTime(snapshot.Duration)}";
+        MusicPlayPauseButton.Content = snapshot.IsPlaying ? "⏸" : "▶";
+        PetMusicPlayPauseButton.Content = snapshot.IsPlaying ? "⏸" : "▶";
+    }
+
+    private static string FormatMusicTime(TimeSpan value)
+    {
+        if (value < TimeSpan.Zero || double.IsNaN(value.TotalSeconds)) value = TimeSpan.Zero;
+        return value.TotalHours >= 1 ? value.ToString(@"h\:mm\:ss") : value.ToString(@"m\:ss");
+    }
+
+    private void AddMusicFilesButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "给主人和未名子选择音乐",
+            Multiselect = true,
+            Filter = "音频文件|*.mp3;*.wav;*.m4a;*.aac;*.wma;*.flac;*.aiff;*.aif|所有文件|*.*",
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        _music.AddFiles(dialog.FileNames);
+        MusicFeedbackText.Text = $"已经添加 {dialog.FileNames.Length} 个选择项。";
+    }
+
+    private void AddMusicFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        using var dialog = new Forms.FolderBrowserDialog
+        {
+            Description = "选择要导入的本地音乐文件夹",
+            ShowNewFolderButton = false,
+            UseDescriptionForTitle = true,
+        };
+        if (dialog.ShowDialog() != Forms.DialogResult.OK || string.IsNullOrWhiteSpace(dialog.SelectedPath)) return;
+        _music.AddFolder(dialog.SelectedPath);
+    }
+
+    private void MusicPlayPauseButton_Click(object sender, RoutedEventArgs e) => _music.PlayPause();
+
+    private void MusicPreviousButton_Click(object sender, RoutedEventArgs e) => _music.Previous();
+
+    private void MusicNextButton_Click(object sender, RoutedEventArgs e) => _music.Next();
+
+    private void MusicPlaylistListBox_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (MusicPlaylistListBox.SelectedIndex >= 0)
+            _music.SelectAndPlay(MusicPlaylistListBox.SelectedIndex);
+    }
+
+    private void RemoveMusicTrackButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (MusicPlaylistListBox.SelectedIndex >= 0)
+            _music.RemoveAt(MusicPlaylistListBox.SelectedIndex);
+    }
+
+    private void ClearMusicPlaylistButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_music.Snapshot().Tracks.Count == 0) return;
+        var result = System.Windows.MessageBox.Show(this, "要清空播放列表吗？本地音乐文件不会被删除。", "清空播放列表",
+            MessageBoxButton.YesNo, MessageBoxImage.Question);
+        if (result == MessageBoxResult.Yes) _music.Clear();
+    }
+
+    private void MusicPositionSlider_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e) =>
+        _musicSeeking = true;
+
+    private void MusicPositionSlider_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        _music.Seek(TimeSpan.FromSeconds(MusicPositionSlider.Value));
+        _musicSeeking = false;
+    }
+
+    private void MusicVolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (!_musicUiReady || _renderingMusicState) return;
+        _music.SetVolume((float)e.NewValue);
+    }
+
+    private void MusicRepeatModeBox_SelectionChanged(
+        object sender,
+        System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (!_musicUiReady || _renderingMusicState) return;
+        var tag = (MusicRepeatModeBox.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Tag?.ToString();
+        if (Enum.TryParse<MusicRepeatMode>(tag, out var mode)) _music.SetRepeatMode(mode);
+    }
+
+    private async void InputBox_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        // 输入法组合期间按 Enter 用于确认候选，此时 Key 为 ImeProcessed，不能当作发送。
+        if (e.Key == Key.ImeProcessed) return;
         if (e.Key == Key.Enter && Keyboard.Modifiers != ModifierKeys.Shift)
         {
             e.Handled = true;
@@ -4387,8 +4857,16 @@ public partial class MainWindow : Window
         _blinkTimer.Stop();
         _mouthTimer.Stop();
         _presenceTimer.Stop();
+        _musicUiTimer.Stop();
+        _musicProgressTimer.Stop();
+        _chatFlushTimer.Stop();
+        _idleGestureTimer.Stop();
+        FlushChatTokens();
+        StopPresenceAnimations();
+        _music.Dispose();
         _tray.Visible = false;
         _tray.Dispose();
+        await _avatarRuntime.DisposeAsync();
         await _pipe.DisposeAsync();
         Close();
         System.Windows.Application.Current.Shutdown();

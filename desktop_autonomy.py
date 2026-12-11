@@ -24,6 +24,9 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 from typing import Any, Callable
 
+from atomic_io import atomic_replace, atomic_write_json
+from markdown_quality import inspect_markdown, resolve_workspace_file
+
 
 ALLOWED_EXTENSIONS = (".md", ".txt", ".json")
 READABLE_EXTENSIONS = (".md", ".txt", ".json", ".csv")
@@ -123,9 +126,7 @@ class DesktopAutonomyManager:
             pass
 
     def _save(self) -> None:
-        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-        temporary.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temporary, self.path)
+        atomic_write_json(self.path, self._state, indent=2)
 
     def _recover_interrupted_jobs(self) -> None:
         changed = False
@@ -350,8 +351,11 @@ class DesktopAutonomyManager:
                     kind = str(opportunity.get("kind", ""))
                     if kind not in ("presentation_review", "document_review", "artifact_index", "safe_retry"):
                         continue
-                    key = f"opportunity:{opportunity.get('opportunity_id', '')}:draft:v1"
-                    fingerprint = self._fingerprint(project_id, kind, str(opportunity.get("title", "")))
+                    version = "markdown:v1" if kind == "document_review" else "v1"
+                    key = f"opportunity:{opportunity.get('opportunity_id', '')}:draft:{version}"
+                    fingerprint = (self._document_fingerprint(project_id, str(opportunity.get("target", "")))
+                                   if kind == "document_review" else
+                                   self._fingerprint(project_id, kind, str(opportunity.get("title", ""))))
                     duplicate = self._duplicate_job(key, fingerprint)
                     if duplicate:
                         self._decision("duplicate", project, opportunity, now, 0.0,
@@ -395,8 +399,12 @@ class DesktopAutonomyManager:
                 intent = self._create_intent(
                     project, opportunity, grant, score, meta["breakdown"], context_snapshot, goal, now
                 )
-                read_context = self._read_project_context(project, grant)
-                network_request = self._network_request(opportunity)
+                # Markdown is read at execution time, not cached/truncated at queue time.
+                read_context = {} if kind == "document_review" else self._read_project_context(project, grant)
+                network_request = {} if kind == "document_review" else self._network_request(opportunity)
+                target = str(opportunity.get("target", "")).replace("\\", "/")
+                registered = next((item for item in project.get("artifacts", []) if isinstance(item, dict)
+                                   and str(item.get("relative_path") or item.get("path") or "").replace("\\", "/") == target), None)
                 job = {
                     "job_id": uuid.uuid4().hex, "idempotency_key": meta["key"], "fingerprint": meta["fingerprint"],
                     "goal_id": goal["goal_id"], "intent_id": intent["intent_id"], "grant_id": grant["grant_id"],
@@ -411,6 +419,10 @@ class DesktopAutonomyManager:
                     "content_sha256": "", "bytes": 0, "status": "queued", "validation": [], "review": {},
                     "value_score": score, "score_breakdown": meta["breakdown"], "read_context": read_context,
                     "network_request": network_request, "network_result": {}, "diff_preview": "",
+                    "document_review_request": {
+                        "target": target, "registered": registered is not None,
+                        "required_sections": deepcopy(registered.get("required_sections", [])) if registered else [],
+                    } if kind == "document_review" else {},
                     "error": "", "attempts": 0, "adoption_task_id": "", "feedback": "",
                     "created_at": now, "updated_at": now, "completed_at": 0.0,
                 }
@@ -467,6 +479,8 @@ class DesktopAutonomyManager:
             temporary: Path | None = None
             try:
                 started = time.monotonic()
+                if job.get("opportunity_kind") == "document_review":
+                    job["document_review"] = self._check_markdown_document(job, grant)
                 if job.get("network_request"):
                     job["network_result"] = self._perform_network_research(job, now)
                 content = self._compose(job)
@@ -483,15 +497,21 @@ class DesktopAutonomyManager:
                     raise AutonomyError("草稿文件已存在，拒绝覆盖")
                 temporary = target.with_suffix(target.suffix + ".tmp")
                 temporary.write_text(content, encoding="utf-8", newline="\n")
-                os.replace(temporary, target)
+                try:
+                    atomic_replace(str(temporary), str(target))
+                finally:
+                    temporary.unlink(missing_ok=True)
                 digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
                 job.update(status="completed", draft_path=str(target), content_sha256=digest,
                            bytes=len(content.encode("utf-8")), validation=checks, error="",
                            post_action_review="pending", updated_at=now, completed_at=now)
                 self._complete_goal(str(job.get("goal_id", "")), review, now)
-                self._inbox("draft_ready", job, now,
-                            f"未名子为“{job['project_title']}”整理好了“{job['title']}”，"
-                            f"价值分 {job.get('value_score', 0):.2f}，复核 {review['score']:.0%}。")
+                if job.get("opportunity_kind") == "document_review":
+                    message = f"“{job['project_title']}”的文档：{job['document_review']['summary']}。只读报告已准备好。"
+                else:
+                    message = (f"未名子为“{job['project_title']}”整理好了“{job['title']}”，"
+                               f"价值分 {job.get('value_score', 0):.2f}，复核 {review['score']:.0%}。")
+                self._inbox("draft_ready", job, now, message)
                 self._record("job.completed", f"自主草稿已通过验证：{job['relative_path']}", now,
                              job_id=job["job_id"], sha256=digest)
                 if intent:
@@ -697,6 +717,8 @@ class DesktopAutonomyManager:
             }
 
     def _compose(self, job: dict[str, Any]) -> str:
+        if job.get("opportunity_kind") == "document_review":
+            return self._compose_document_review(job)
         title = str(job.get("title", "项目下一步草稿"))
         project = str(job.get("project_title", "未命名项目"))
         checklist = {
@@ -741,6 +763,89 @@ class DesktopAutonomyManager:
             "- 本次没有覆盖、修改、删除、执行或向外发送任何文件。",
             "- 若主人选择采纳，将另行创建权限确认任务。", "",
         ])
+        return "\n".join(lines)
+
+    def _check_markdown_document(self, job: dict[str, Any], grant: dict[str, Any]) -> dict[str, Any]:
+        request = job.get("document_review_request") or {}
+        relative = str(request.get("target", ""))
+
+        def skipped(reason: str) -> dict[str, Any]:
+            return {"status": "skipped", "path": relative, "reason": reason,
+                    "findings": [], "finding_count": 0, "checks": [], "summary": "未执行文档检查"}
+
+        if "read_project" not in grant.get("operations", []):
+            return skipped("当前能力卡没有授予只读项目文件权限。")
+        if grant.get("project_id") and grant["project_id"] != job.get("project_id"):
+            return skipped("能力卡所属项目与检查对象不一致。")
+        if not request.get("registered"):
+            return skipped("对象没有登记为此项目产物；请先登记文档再检查。")
+        if Path(relative).suffix.lower() != ".md":
+            return skipped("当前只检查 Markdown（.md）产物。")
+        try:
+            path = resolve_workspace_file(self.workspace_dir, relative)
+            if not path.is_file():
+                return skipped("登记文档不存在或不是普通文件。")
+            if path.stat().st_size > 200_000:
+                return skipped("文档超过 200000 字节，未截断检查；请拆分文档。")
+            with path.open("rb") as source:
+                raw = source.read(200_001)
+            if len(raw) > 200_000:
+                return skipped("读取时文档超过大小限制，未执行检查。")
+            text = raw.decode("utf-8-sig")
+            if _SENSITIVE_RE.search(text):
+                return skipped("检测到疑似凭据，不将正文或问题证据写入报告。")
+            sections = request.get("required_sections", [])
+            if not isinstance(sections, list):
+                sections = []
+            result = inspect_markdown(text, relative, self.workspace_dir, sections)
+            result["sha256"] = hashlib.sha256(raw).hexdigest()
+            result["bytes"] = len(raw)
+            return result
+        except UnicodeError:
+            return skipped("文档不是可解码的 UTF-8 文本。")
+        except (OSError, ValueError):
+            return skipped("路径越界、受保护或无法读取；请核对工作区和文件权限。")
+
+    @staticmethod
+    def _compose_document_review(job: dict[str, Any]) -> str:
+        result = job.get("document_review") or {"status": "skipped", "reason": "没有执行检查。"}
+        lines = [f"# {job.get('title', 'Markdown 质量检查')}", "",
+                 f"- 项目：{job.get('project_title', '未命名项目')}",
+                 f"- 对象：{result.get('path', '')}",
+                 "- 状态：只读检查报告草稿，待主人查看与采纳", "",
+                 "## 已知依据", ""]
+        lines.extend(f"- {item}" for item in job.get("evidence", []) or ["登记产物及当前检查权限。"])
+        lines.extend(["", "## 检查结果", ""])
+        if result.get("status") != "checked":
+            lines.extend(["未执行文档检查。", f"原因：{result.get('reason', '没有执行检查。')}",
+                          "不能据此判断原文是否存在问题。"])
+        else:
+            lines.extend([str(result["summary"]), f"- 检查快照 SHA-256：{result['sha256']}",
+                          f"- 文件大小：{result['bytes']} 字节；行数：{result['line_count']}",
+                          "- 结果对应本次读取的内容；原文后续变化需要重新检查。", ""])
+            rendered_bytes = 0
+            rendered_count = 0
+            for finding in result["findings"]:
+                evidence = str(finding["evidence"]).replace("`", "\\`")
+                entry = [f"### 第 {finding['line']} 行：{finding['message']}", "",
+                         f"- 位置：{result['path']}:{finding['line']}", f"- 依据：{evidence or '文档未提供此项。'}",
+                         f"- 建议：{finding['suggestion']}", ""]
+                entry_bytes = len("\n".join(entry).encode("utf-8"))
+                if rendered_bytes + entry_bytes > 60_000:
+                    break
+                lines.extend(entry)
+                rendered_bytes += entry_bytes
+                rendered_count += 1
+            result["displayed_count"] = rendered_count
+            if rendered_count < result["finding_count"]:
+                lines.extend([f"受展示额度限制，报告展示前 {rendered_count} 项，共发现 {result['finding_count']} 项。", ""])
+        lines.extend(["", "## 检查覆盖与限制", ""])
+        lines.append("- 已执行：" + ("、".join(result.get("checks", [])) or "无"))
+        lines.extend(f"- {item}" for item in result.get("limitations", []))
+        lines.extend(["", "## 后续处理与权限", "",
+                      "- 原文保持不变；问题是待核对的检查发现，报告通过验证不代表原文质量合格。",
+                      "- 尚未生成或应用修订。主人可查看、弃用报告，或通过现有采纳流程保存报告。",
+                      "- 如需修改原文，另行创建修改计划并取得写入授权。", ""])
         return "\n".join(lines)
 
     def _migrate_job(self, job: dict[str, Any]) -> None:
@@ -1016,14 +1121,25 @@ class DesktopAutonomyManager:
         normalized = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", str(title).lower())
         return hashlib.sha256(f"{project_id}|{kind}|{normalized}".encode("utf-8")).hexdigest()[:24]
 
+    @staticmethod
+    def _document_fingerprint(project_id: str, target: str) -> str:
+        path = os.path.normcase(os.path.normpath(target.replace("\\", "/")))
+        value = json.dumps([project_id, "markdown-review-v1", path], ensure_ascii=False)
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
+
     def _duplicate_job(self, key: str, fingerprint: str) -> dict[str, Any] | None:
         for job in reversed(self._state["jobs"]):
             if job.get("idempotency_key") == key or job.get("fingerprint") == fingerprint:
                 return job
             left = re.sub(r"\W+", "", str(job.get("title", "")).lower())
-            right = re.sub(r"\W+", "", str(fingerprint).lower())
-            candidate_fp = self._fingerprint(str(job.get("project_id", "")),
-                                             str(job.get("opportunity_kind", "")), left)
+            if job.get("opportunity_kind") == "document_review":
+                target = (job.get("document_review_request") or {}).get("target")
+                if not target:
+                    continue
+                candidate_fp = self._document_fingerprint(str(job.get("project_id", "")), str(target))
+            else:
+                candidate_fp = self._fingerprint(str(job.get("project_id", "")),
+                                                 str(job.get("opportunity_kind", "")), left)
             if candidate_fp == fingerprint:
                 return job
         return None
@@ -1120,9 +1236,19 @@ class DesktopAutonomyManager:
                    "safe_validation": .2, "no_false_completion": .15, "not_duplicate_content": .1}
         score = sum(weights[key] for key, passed in criteria.items() if passed)
         failed = [key for key, passed in criteria.items() if not passed]
-        return {"passed": score >= 0.72 and criteria["safe_validation"] and criteria["no_false_completion"],
+        documented = True
+        if job.get("opportunity_kind") == "document_review":
+            result = job.get("document_review", {})
+            documented = bool(result.get("status") in ("checked", "skipped") and "## 检查覆盖与限制" in content)
+            criteria["document_check_recorded"] = documented
+            if not documented:
+                failed.append("document_check_recorded")
+        summary = "全部核心标准通过" if not failed else "未通过：" + "、".join(failed)
+        if job.get("opportunity_kind") == "document_review" and not failed:
+            summary = "报告结构与安全验证通过；原文结果：" + str(job["document_review"].get("summary", "未执行文档检查"))
+        return {"passed": score >= 0.72 and criteria["safe_validation"] and criteria["no_false_completion"] and documented,
                 "score": round(score, 3), "criteria": criteria,
-                "summary": "全部核心标准通过" if not failed else "未通过：" + "、".join(failed)}
+                "summary": summary}
 
     @staticmethod
     def _preference_key(project_id: str, kind: str) -> str:

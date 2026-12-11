@@ -11,6 +11,8 @@ import threading
 import time
 from typing import Callable
 
+from atomic_io import atomic_write_json
+
 
 _TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 _FREQUENCY_SCALE = {
@@ -314,10 +316,7 @@ class ProactiveManager:
 
     def _save(self):
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        temp_path = self.path + ".tmp"
-        with open(temp_path, "w", encoding="utf-8") as file:
-            json.dump(self._state, file, ensure_ascii=False, indent=2)
-        os.replace(temp_path, self.path)
+        atomic_write_json(self.path, self._state, indent=2)
 
     @staticmethod
     def _valid_time(value, fallback: str) -> str:

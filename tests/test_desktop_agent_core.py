@@ -15,6 +15,7 @@ from desktop_agent_core import (
     DesktopGoalPlanner,
     PipeClient,
     RuntimeStore,
+    _SUFFIX_KAOMOJI,
     _atomic_json_write,
 )
 
@@ -25,11 +26,15 @@ class RuntimeStoreTests(unittest.TestCase):
         self.assertIn("主人是你最重要的人", DESKTOP_SYSTEM_PROMPT)
         self.assertIn("不要退化成没有关系感的通用客服", DESKTOP_SYSTEM_PROMPT)
         self.assertIn("桌面载体规则", DESKTOP_SYSTEM_PROMPT)
+        self.assertIn("这条通道的颜文字密度更高", DESKTOP_SYSTEM_PROMPT)
+        self.assertIn("颜文字是你表达情绪的首选", DESKTOP_SYSTEM_PROMPT)
+        self.assertNotIn("大多数回复至少自然带一个", DESKTOP_SYSTEM_PROMPT)
 
     def test_qq_safe_agent_uses_the_same_core_persona_card(self):
         prompt = Agent(safe_mode=True)._system_prompt
         self.assertIn("未名子核心人格卡", prompt)
         self.assertIn("主人是你最重要的人", prompt)
+        self.assertIn("颜文字是你表达情绪的首选", prompt)
 
     def test_proactive_style_validation_keeps_messages_grounded(self):
         care = {"kind": "care_break"}
@@ -96,7 +101,58 @@ class RuntimeStoreTests(unittest.TestCase):
         response = DesktopConversation._local_gesture_response("摸摸头")
         self.assertIn("主人", response)
         self.assertIn("摸", response)
+        self.assertIn("我", response)
+        self.assertNotIn("未名子", response)
         self.assertEqual(DesktopConversation._local_gesture_response("帮我分析摸头的含义"), "")
+
+    def test_music_commands_are_parsed_into_deterministic_desktop_actions(self):
+        snapshot = {
+            "tracks": ["Rain", "Forest Night", "Study Beats"],
+            "current_index": 1,
+            "is_playing": True,
+            "volume": 0.42,
+            "repeat_mode": "Sequential",
+        }
+        cases = {
+            "下一首": {"action": "next"},
+            "音量调到30%": {"action": "set_volume", "value": 0.3},
+            "声音小一点": {"action": "set_volume", "value": 0.32},
+            "单曲循环": {"action": "set_repeat", "mode": "RepeatOne"},
+            "播放第二首": {"action": "play_index", "index": 1},
+            "播放《Study Beats》": {"action": "play_index", "index": 2},
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                command, response = DesktopCore._music_chat_material(text, snapshot)
+                self.assertEqual(expected, command)
+                self.assertIn("主人", response)
+
+    def test_music_status_and_unrelated_requests_do_not_emit_commands(self):
+        snapshot = {
+            "tracks": ["Rain", "Forest Night"],
+            "current_index": 1,
+            "is_playing": False,
+            "volume": 0.42,
+        }
+        command, response = DesktopCore._music_chat_material("现在播放什么歌", snapshot)
+        self.assertIsNone(command)
+        self.assertIn("Forest Night", response)
+        self.assertIn("暂停", response)
+
+        command, response = DesktopCore._music_chat_material("帮我写一个音乐播放器", snapshot)
+        self.assertIsNone(command)
+        self.assertEqual("", response)
+
+    def test_music_point_request_reports_empty_or_out_of_range_playlist(self):
+        command, response = DesktopCore._music_chat_material("播放音乐", {"tracks": []})
+        self.assertIsNone(command)
+        self.assertIn("播放列表还是空的", response)
+
+        command, response = DesktopCore._music_chat_material(
+            "播放第十首", {"tracks": ["A", "B"], "current_index": 0}
+        )
+        self.assertIsNone(command)
+        self.assertIn("只有 2 首", response)
 
     def test_local_gesture_obeys_expression_rotation(self):
         kaomoji = DesktopConversation._local_gesture_response("摸摸头", "kaomoji")
@@ -109,17 +165,55 @@ class RuntimeStoreTests(unittest.TestCase):
         self.assertNotIn("喵", plain)
         self.assertNotIn("*/ω＼*", plain)
 
+    def test_local_gesture_keeps_first_person_voice(self):
+        for gesture_text in ("摸摸头", "抱抱", "拍拍"):
+            for expression in ("kaomoji", "meow", "gesture", "plain"):
+                with self.subTest(gesture=gesture_text, expression=expression):
+                    response = DesktopConversation._local_gesture_response(
+                        gesture_text, expression
+                    )
+                    self.assertTrue(response)
+                    self.assertIn("我", response)
+                    self.assertNotIn("未名子", response)
+
     def test_missing_planned_kaomoji_gets_one_stream_safe_suffix(self):
         suffix = DesktopConversation._planned_expression_suffix("主人，我整理好啦。", "kaomoji")
-        self.assertEqual(suffix, " (｡･ω･｡)")
-        self.assertEqual(
-            DesktopConversation._planned_expression_suffix("主人，我整理好啦 (｡･ω･｡)", "kaomoji"),
-            "",
-        )
+        self.assertIn(suffix, _SUFFIX_KAOMOJI)
         self.assertEqual(
             DesktopConversation._planned_expression_suffix("主人，我整理好啦。", "meow"),
             "",
         )
+        self.assertEqual(
+            DesktopConversation._planned_expression_suffix("主人，我整理好啦。", "kaomoji"),
+            suffix,
+        )
+
+    def test_kaomoji_may_stack_but_stops_at_the_limit(self):
+        # 只有一个颜文字时允许再堆一个
+        one = DesktopConversation._planned_expression_suffix("主人，我整理好啦 (｡･ω･｡)", "kaomoji")
+        self.assertIn(one, _SUFFIX_KAOMOJI)
+        # 括号里不是颜文字的话不算数（避免把“（三分钟）”当成颜文字）
+        self.assertIn(
+            DesktopConversation._planned_expression_suffix("主人，等我（三分钟）就好。", "kaomoji"),
+            _SUFFIX_KAOMOJI,
+        )
+        # 已经堆到上限就不要再补
+        self.assertEqual(
+            DesktopConversation._planned_expression_suffix(
+                "主人，我整理好啦 (｡･ω･｡) 真的 (*´▽`*) 好啦 (>_<)", "kaomoji"
+            ),
+            "",
+        )
+        self.assertEqual(DesktopConversation._kaomoji_count("主人，我整理好啦。"), 0)
+        self.assertEqual(DesktopConversation._kaomoji_count("主人 (｡･ω･｡) (~_~;) (>_<)"), 3)
+
+    def test_planned_kaomoji_suffix_varies_instead_of_repeating_one_face(self):
+        suffixes = {
+            DesktopConversation._planned_expression_suffix(f"主人，第{index}件事我整理好啦。", "kaomoji")
+            for index in range(30)
+        }
+        self.assertGreater(len(suffixes), 1)
+        self.assertTrue(suffixes.issubset(set(_SUFFIX_KAOMOJI)))
 
     def test_run_lifecycle_is_persisted(self):
         with tempfile.TemporaryDirectory() as directory:

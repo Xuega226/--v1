@@ -107,6 +107,32 @@ class DailyStateTests(unittest.TestCase):
         self.assertGreater(after["social_desire"], before["social_desire"])
         self.assertIn("收到了主人的消息", manager.context(now=now + 1))
 
+    def test_context_has_explicit_local_day_and_relative_date_anchors(self):
+        now = self.local_time(2026, 8, 14, 9, 7)
+        manager = DailyStateManager(self.path, ledger=self.ledger)
+        manager.reset_day(now)
+
+        context = manager.context(now=now)
+
+        self.assertIn("当前本地时间：2026-08-14 09:07（星期五）", context)
+        self.assertIn("昨天=2026-08-13；今天=2026-08-14；明天=2026-08-15", context)
+        self.assertIn("即使主人没有提醒", context)
+
+    def test_natural_day_rollover_is_detected_and_explained_to_model(self):
+        before_midnight = self.local_time(2026, 8, 14, 23, 59)
+        after_midnight = self.local_time(2026, 8, 15, 0, 1)
+        manager = DailyStateManager(self.path, ledger=self.ledger)
+        manager.reset_day(before_midnight)
+
+        state = manager.tick(after_midnight)
+        context = manager.context(now=after_midnight)
+
+        self.assertEqual("2026-08-15", state["date"])
+        self.assertEqual("2026-08-14", state["rollover_from"])
+        self.assertEqual(1, state["rollover_days"])
+        self.assertIn("日期已从 2026-08-14 切换到 2026-08-15", context)
+        self.assertIn("旧的“今天”沿用到当前自然日", context)
+
     def test_manual_public_activity_becomes_verified_candidate(self):
         now = self.local_time(2026, 8, 9, 20)
         manager = DailyStateManager(self.path, ledger=self.ledger)

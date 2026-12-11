@@ -26,7 +26,7 @@ from config import (
 )
 from wechat_adapter import WeChatAdapter
 from session_manager import SessionManager
-from agent import Agent
+from agent import Agent, ToolPermissionContext
 
 # ── Windows 控制台 UTF-8 ────────────────────────────────
 
@@ -178,7 +178,11 @@ def handle_message(
 
     try:
         print(f"[Bot] user={user_id[:30]}, input={text[:80]}")
-        result = agent.run_cli(agent_input)
+        # 微信事件没有 QQ 群授权：只能读写文件（且仅主人），不能操作 QQ 团务。
+        permission_context = ToolPermissionContext.wechat_private(
+            user_id=user_id, is_owner=is_creator,
+        )
+        result = agent.run_cli(agent_input, permission_context=permission_context)
         sessions.save(session_key)
         print(f"[Bot] done, len={len(result)}")
 

@@ -18,6 +18,53 @@ class DesktopProactiveManagerTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_explicit_exam_completion_closes_loop_without_active_prompt(self):
+        self.manager.sync_open_loops([{
+            "memory_id": "exam", "kind": "open_loop", "content": "我明天考教资",
+            "created_at": self.noon,
+        }], now=self.noon)
+        self.manager.observe_owner_message("我还没考完教资", now=self.noon + 10)
+        self.assertEqual(1, len(self.manager.status(self.noon + 10)["open_loops"]))
+        self.manager.observe_owner_message("我考完教资了", now=self.noon + 20)
+        self.assertEqual([], self.manager.status(self.noon + 20)["open_loops"])
+        self.assertEqual([], self.manager.status(self.noon + 20)["pending"])
+
+    def test_source_reconciliation_uses_exact_states_not_limited_result_absence(self):
+        self.manager.sync_open_loops([{
+            "memory_id": "exam", "kind": "open_loop", "content": "我明天考教资",
+            "created_at": self.noon,
+        }], now=self.noon)
+        self.manager.sync_open_loops([], now=self.noon + 1)
+        self.assertEqual(["exam"], self.manager.tracked_memory_ids())
+        self.manager.sync_open_loops([], source_states={"exam": "resolved"}, now=self.noon + 2)
+        self.assertEqual([], self.manager.status(self.noon + 2)["open_loops"])
+        self.assertEqual([], self.manager.status(self.noon + 2)["pending"])
+        self.assertEqual("resolved", self.manager._state["open_loops"][0]["status"])
+
+    def test_deleted_source_dismisses_loop_without_claiming_completion(self):
+        self.manager.sync_open_loops([{
+            "memory_id": "exam", "kind": "open_loop", "content": "我明天考教资",
+            "created_at": self.noon,
+        }], now=self.noon)
+        self.manager.sync_open_loops([], source_states={"exam": "missing"}, now=self.noon + 1)
+        self.assertEqual("dismissed", self.manager._state["open_loops"][0]["status"])
+        self.assertEqual([], self.manager.status(self.noon + 1)["pending"])
+
+    def test_completion_retires_digest_and_preserves_other_pending_items(self):
+        self.manager.sync_open_loops([{
+            "memory_id": "exam", "kind": "open_loop", "content": "我待会考教资",
+            "created_at": self.noon - 3 * 3600,
+        }], now=self.noon)
+        other = self.manager.submit(kind="suggestion", title="另一件事", message="另一件事",
+                                     reason="测试", now=self.noon)
+        digest = self.manager.tick(visible=True, full_screen=False, idle_seconds=0, now=self.noon)
+        self.assertEqual("digest", digest["kind"])
+        self.manager.sync_open_loops([], source_states={"exam": "resolved"}, now=self.noon + 1)
+        snapshot = self.manager.status(self.noon + 1)
+        self.assertEqual([], snapshot["open_loops"])
+        self.assertEqual([other["id"]], [item["id"] for item in snapshot["pending"]])
+        self.assertIsNone(snapshot["active"])
+
     def test_deduplicates_and_persists_candidates(self):
         first = self.manager.submit(
             kind="follow_up", title="待续", message="后来怎么样了？", reason="真实待续事项",

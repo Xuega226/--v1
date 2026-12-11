@@ -18,6 +18,13 @@ class SocialStateManagerTests(unittest.TestCase):
     def tearDown(self):
         self.tempdir.cleanup()
 
+    def test_completed_exam_no_longer_generates_social_follow_up(self):
+        self.manager.observe_message("group", "100", "小明", "明天我要参加考试", now=1000)
+        self.manager.observe_message("other-group", "100", "小明", "我考完了", now=2000)
+        restored = SocialStateManager(self.path)
+        snapshot = restored.observe_message("group", "100", "小明", "我回来啦", now=10000)
+        self.assertEqual("", snapshot.follow_up)
+
     def test_relationship_is_global_but_topics_are_group_local(self):
         self.manager.observe_message(
             "group-a", "100", "小明", "明天要复习考试了", now=1000

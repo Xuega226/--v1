@@ -16,6 +16,118 @@ import datetime
 from tools.base import Tool
 
 
+# ── 群号与路径安全 ───────────────────────────────────────────
+
+TRPG_PERMISSION_DENIED = "⚠️ 权限不足：群号无效或越权，已拒绝本次团务操作喵。"
+
+
+def is_plain_group_id(group_id) -> bool:
+    """群号必须是纯 ASCII 数字，拒绝父目录、绝对路径和其他注入写法。"""
+    if group_id is None or isinstance(group_id, bool):
+        return False
+    text = str(group_id).strip()
+    return bool(text) and text.isascii() and text.isdigit()
+
+
+def _path_within(root: str, path: str) -> bool:
+    """判断 path 的真实解析结果是否仍位于 root 的真实路径之内。"""
+    if not root or not path:
+        return False
+    try:
+        root_real = os.path.normcase(os.path.realpath(root))
+        path_real = os.path.normcase(os.path.realpath(path))
+    except (OSError, ValueError, TypeError):
+        return False
+    if path_real == root_real:
+        return True
+    return path_real.startswith(root_real + os.sep)
+
+
+def _is_requested_group_dir(trpg_root: str, group_dir: str, group_name: str) -> bool:
+    """确认群目录的真实解析落点就是团务根目录下名为 ``group_name`` 的那个群。
+
+    仅要求“解析后仍在 trpg 根目录内”会放行同一根目录内指向另一个群的
+    junction/symlink（例如 ``trpg/123`` -> ``trpg/456``）。这里改为要求解析
+    结果与 ``<真实 trpg 根>/<群号>`` 完全一致，跨群链接因此在读取、写入或
+    建目录前被拒绝。
+    """
+    try:
+        root_real = os.path.normcase(os.path.realpath(trpg_root))
+        dir_real = os.path.normcase(os.path.realpath(group_dir))
+        expected = os.path.join(root_real, os.path.normcase(group_name))
+    except (OSError, ValueError, TypeError):
+        return False
+    return dir_real == expected
+
+
+def resolve_group_dir(workspace: str, group_id, create: bool = False) -> str:
+    """返回 `<workspace>/trpg/<群号>` 的授权路径。
+
+    非纯数字群号、解析后越出工作区或团务目录、trpg/群号目录本身是
+    junction/symlink 逃逸，或解析落点属于同一团务根目录下的另一个群时，
+    一律返回空串；``create`` 为真时才会创建目录。拒绝发生在任何读写或
+    建目录之前，不产生文件系统副作用。
+    """
+    if not is_plain_group_id(group_id):
+        return ""
+    try:
+        workspace = os.path.abspath(workspace)
+    except (OSError, ValueError, TypeError):
+        return ""
+    group_name = str(group_id).strip()
+    trpg_root = os.path.join(workspace, "trpg")
+    group_dir = os.path.join(trpg_root, group_name)
+    if not _path_within(workspace, trpg_root):
+        return ""
+    if not _path_within(trpg_root, group_dir):
+        return ""
+    if not _is_requested_group_dir(trpg_root, group_dir, group_name):
+        return ""
+    if create:
+        try:
+            os.makedirs(group_dir, exist_ok=True)
+        except OSError:
+            return ""
+        if not _path_within(workspace, trpg_root):
+            return ""
+        if not _path_within(trpg_root, group_dir):
+            return ""
+        if not _is_requested_group_dir(trpg_root, group_dir, group_name):
+            return ""
+    return group_dir
+
+
+def group_file_path(group_dir: str, filename: str) -> str:
+    """在已授权的群目录内返回 ``filename`` 的安全路径。
+
+    仅当文件名是单一组成部分，且其真实解析结果仍位于 ``group_dir`` 内时
+    返回路径。单个文件也可能是指向别处的链接（例如同一团务根目录下另一群
+    的 ``game_session.json`` 或角色卡），此时真实落点会落到群目录之外，
+    返回空串。校验不读取、写入或创建任何文件。
+    """
+    if not group_dir or not filename:
+        return ""
+    text = str(filename)
+    if os.path.basename(text) != text:
+        return ""
+    path = os.path.join(group_dir, text)
+    if not _path_within(group_dir, path):
+        return ""
+    return path
+
+
+def resolve_group_file(workspace: str, group_id, filename: str) -> str:
+    """返回 ``<workspace>/trpg/<群号>/<filename>`` 的授权路径。
+
+    群号非法、群目录本身是链接逃逸，或该文件是指向别处的文件链接时返回
+    空串。拒绝发生在任何读取、写入或建目录之前，不产生文件系统副作用。
+    """
+    group_dir = resolve_group_dir(workspace, group_id)
+    if not group_dir:
+        return ""
+    return group_file_path(group_dir, filename)
+
+
 # ── 角色卡 JSON 模板 ─────────────────────────────────────────
 
 def _default_coc_sheet(name: str, player: str) -> dict:
@@ -93,9 +205,11 @@ def is_trpg_active(workspace: str, group_id: str) -> bool:
 
     供 qq_bot.py 在路由消息前调用：如果返回 True，
     全群消息统一路由到共享会话 `trpg_{group_id}`。
+    群号非法、路径越界或 game_session.json 是指向别处的文件链接时
+    视为没有进行中的跑团，不读取任何文件。
     """
-    path = os.path.join(workspace, "trpg", str(group_id), "game_session.json")
-    if not os.path.isfile(path):
+    path = resolve_group_file(workspace, group_id, "game_session.json")
+    if not path or not os.path.isfile(path):
         return False
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -107,78 +221,125 @@ def is_trpg_active(workspace: str, group_id: str) -> bool:
 # ── 基类 ─────────────────────────────────────────────────────
 
 class _TRPGBaseTool(Tool):
-    """TRPG 工具基类：按群号隔离角色卡和团务数据。"""
+    """TRPG 工具基类：按群号隔离角色卡和团务数据。
+
+    所有路径都由已校验的群号推导，并在读写或建目录前确认仍位于授权
+    团务目录内；非法群号、父目录/绝对路径和链接逃逸一律返回空路径。
+    """
 
     def __init__(self, workspace: str = "."):
         self.workspace = os.path.abspath(workspace)
 
     # ── 目录结构 ───────────────────────────────────────────
 
-    def _group_dir(self, group_id: str) -> str:
-        d = os.path.join(self.workspace, "trpg", str(group_id))
-        os.makedirs(d, exist_ok=True)
-        return d
+    def _group_dir(self, group_id: str, create: bool = False) -> str:
+        return resolve_group_dir(self.workspace, group_id, create=create)
 
-    def _char_dir(self, group_id: str) -> str:
-        d = os.path.join(self._group_dir(group_id), "characters")
-        os.makedirs(d, exist_ok=True)
-        return d
+    def _char_dir(self, group_id: str, create: bool = False) -> str:
+        group_dir = self._group_dir(group_id, create=create)
+        if not group_dir:
+            return ""
+        char_dir = os.path.join(group_dir, "characters")
+        if not _path_within(group_dir, char_dir):
+            return ""
+        if create:
+            try:
+                os.makedirs(char_dir, exist_ok=True)
+            except OSError:
+                return ""
+            if not _path_within(group_dir, char_dir):
+                return ""
+        return char_dir
 
-    def _char_path(self, group_id: str, name: str) -> str:
-        safe = name.replace("/", "_").replace("\\", "_").replace(":", "_")
-        return os.path.join(self._char_dir(group_id), f"{safe}.json")
+    def _char_path(self, group_id: str, name: str, create: bool = False) -> str:
+        char_dir = self._char_dir(group_id, create=create)
+        if not char_dir:
+            return ""
+        safe = str(name).replace("/", "_").replace("\\", "_").replace(":", "_").strip()
+        if not safe:
+            return ""
+        return group_file_path(char_dir, f"{safe}.json")
 
-    def _game_session_path(self, group_id: str) -> str:
-        return os.path.join(self._group_dir(group_id), "game_session.json")
+    def _game_session_path(self, group_id: str, create: bool = False) -> str:
+        group_dir = self._group_dir(group_id, create=create)
+        if not group_dir:
+            return ""
+        return group_file_path(group_dir, "game_session.json")
+
+    def _guard_group(self, group_id) -> str:
+        """所有团务工具入口的统一校验；返回拒绝文案，合法返回空串。
+
+        除群目录本身外，也校验 ``characters`` 子目录的解析落点：它若链接到
+        同一根目录下的另一个群，同样在任何读取、写入或建目录前拒绝。
+        """
+        if not self._group_dir(group_id):
+            return TRPG_PERMISSION_DENIED
+        if not self._char_dir(group_id):
+            return TRPG_PERMISSION_DENIED
+        return ""
 
     # ── 角色卡读写 ─────────────────────────────────────────
 
     def _load_char(self, group_id: str, name: str) -> dict | None:
         path = self._char_path(group_id, name)
-        if not os.path.isfile(path):
+        if not path or not os.path.isfile(path):
             return None
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
 
-    def _save_char(self, group_id: str, name: str, data: dict):
-        path = self._char_path(group_id, name)
+    def _save_char(self, group_id: str, name: str, data: dict) -> bool:
+        path = self._char_path(group_id, name, create=True)
+        if not path:
+            return False
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        return True
 
-    def _delete_char_file(self, group_id: str, name: str):
+    def _delete_char_file(self, group_id: str, name: str) -> bool:
         path = self._char_path(group_id, name)
-        if os.path.isfile(path):
-            os.remove(path)
+        if not path or not os.path.isfile(path):
+            return False
+        os.remove(path)
+        return True
 
     def _list_chars(self, group_id: str) -> list[str]:
         d = self._char_dir(group_id)
         names = []
-        if not os.path.isdir(d):
+        if not d or not os.path.isdir(d):
             return names
         for fname in os.listdir(d):
-            if fname.endswith(".json"):
-                try:
-                    with open(os.path.join(d, fname), "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    names.append(data.get("name", fname[:-5]))
-                except Exception:
-                    names.append(fname[:-5])
+            if not fname.endswith(".json"):
+                continue
+            # 单个文件也可能是指向别处的链接；校验真实落点后再打开，
+            # 指向同根下另一群角色卡时直接跳过，不读取其内容。
+            path = group_file_path(d, fname)
+            if not path:
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                names.append(data.get("name", fname[:-5]))
+            except Exception:
+                names.append(fname[:-5])
         return sorted(names)
 
     # ── 团务会话读写 ──────────────────────────────────────
 
     def _load_game_session(self, group_id: str) -> dict:
         path = self._game_session_path(group_id)
-        if not os.path.isfile(path):
+        if not path or not os.path.isfile(path):
             return _default_game_session(group_id)
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
 
-    def _save_game_session(self, gs: dict):
+    def _save_game_session(self, gs: dict) -> bool:
         gs["updated_at"] = datetime.datetime.now().isoformat()
-        path = self._game_session_path(gs["group_id"])
+        path = self._game_session_path(gs["group_id"], create=True)
+        if not path:
+            return False
         with open(path, "w", encoding="utf-8") as f:
             json.dump(gs, f, ensure_ascii=False, indent=2)
+        return True
 
     # ── 通用工具方法 ──────────────────────────────────────
 
@@ -232,6 +393,9 @@ class CreateCharacterTool(_TRPGBaseTool):
         self, group_id: str, name: str, player: str = "", system: str = "coc7",
         attributes: str = "", occupation: str = "", race: str = "", class_name: str = "",
     ) -> str:
+        denial = self._guard_group(group_id)
+        if denial:
+            return denial
         existing = self._load_char(group_id, name)
         if existing:
             return f"⚠️ 本群已有角色「{name}」喵！换个名字吧~"
@@ -268,7 +432,8 @@ class CreateCharacterTool(_TRPGBaseTool):
             except json.JSONDecodeError:
                 return "⚠️ attributes 参数 JSON 格式错误喵！"
 
-        self._save_char(group_id, name, sheet)
+        if not self._save_char(group_id, name, sheet):
+            return TRPG_PERMISSION_DENIED
         out = self._format_sheet(sheet)
         return f"✨ 角色「{name}」创建成功喵！\n\n{out}"
 
@@ -317,6 +482,9 @@ class ViewCharacterTool(_TRPGBaseTool):
         }
 
     def execute(self, group_id: str, name: str) -> str:
+        denial = self._guard_group(group_id)
+        if denial:
+            return denial
         sheet = self._load_char(group_id, name)
         if not sheet:
             return f"⚠️ 本群找不到角色「{name}」喵… 先用 trpg_create_character 创建吧！"
@@ -347,6 +515,9 @@ class ListCharactersTool(_TRPGBaseTool):
         }
 
     def execute(self, group_id: str) -> str:
+        denial = self._guard_group(group_id)
+        if denial:
+            return denial
         names = self._list_chars(group_id)
         if not names:
             return "📭 本群还没有角色喵~ 用 trpg_create_character 来创建第一个吧！"
@@ -405,6 +576,9 @@ class AttributeCheckTool(_TRPGBaseTool):
         difficulty: str = "regular", dc: int = 0,
         advantage: str = "normal", bonus: int = 0,
     ) -> str:
+        denial = self._guard_group(group_id)
+        if denial:
+            return denial
         sheet = self._load_char(group_id, character)
         if not sheet:
             return f"⚠️ 本群找不到角色「{character}」喵…"
@@ -538,6 +712,9 @@ class UpdateCharacterTool(_TRPGBaseTool):
         hp_delta: int = 0, san_delta: int = 0, luck_delta: int = 0, mp_delta: int = 0,
         add_item: str = "", remove_item: str = "", notes: str = "", set_attr: str = "",
     ) -> str:
+        denial = self._guard_group(group_id)
+        if denial:
+            return denial
         sheet = self._load_char(group_id, character)
         if not sheet:
             return f"⚠️ 本群找不到角色「{character}」喵…"
@@ -610,7 +787,8 @@ class UpdateCharacterTool(_TRPGBaseTool):
 
         sheet["derived"] = derived
         sheet["inventory"] = inventory
-        self._save_char(group_id, character, sheet)
+        if not self._save_char(group_id, character, sheet):
+            return TRPG_PERMISSION_DENIED
         return f"🔄 角色「{character}」更新完成！\n" + "\n".join(f"   {c}" for c in changes)
 
 
@@ -639,10 +817,14 @@ class DeleteCharacterTool(_TRPGBaseTool):
         }
 
     def execute(self, group_id: str, name: str) -> str:
+        denial = self._guard_group(group_id)
+        if denial:
+            return denial
         sheet = self._load_char(group_id, name)
         if not sheet:
             return f"⚠️ 本群找不到角色「{name}」喵…"
-        self._delete_char_file(group_id, name)
+        if not self._delete_char_file(group_id, name):
+            return TRPG_PERMISSION_DENIED
         return f"🗑️ 角色「{name}」已删除。愿ta安息喵…"
 
 
@@ -681,6 +863,9 @@ class CombatInitiativeTool(_TRPGBaseTool):
         self, group_id: str, characters: str,
         bonuses: str = "", npcs: str = "", npc_bonuses: str = "",
     ) -> str:
+        denial = self._guard_group(group_id)
+        if denial:
+            return denial
         pc_names = [n.strip() for n in characters.split(",") if n.strip()]
         pc_bonuses = [int(b.strip()) for b in bonuses.split(",")] if bonuses else []
         npc_names = [n.strip() for n in npcs.split(",")] if npcs else []
@@ -721,7 +906,8 @@ class CombatInitiativeTool(_TRPGBaseTool):
             }
             for (total, roll, bonus, name, hp, is_npc) in results
         ]
-        self._save_game_session(gs)
+        if not self._save_game_session(gs):
+            return TRPG_PERMISSION_DENIED
 
         # ── 格式化输出 ──────────────────────────────
         lines = [f"⚔️ 先攻顺序 (第 1 回合):"]
@@ -768,6 +954,9 @@ class NextTurnTool(_TRPGBaseTool):
         }
 
     def execute(self, group_id: str) -> str:
+        denial = self._guard_group(group_id)
+        if denial:
+            return denial
         gs = self._load_game_session(group_id)
         if not gs.get("active") or not gs.get("turn_order"):
             return "⚠️ 当前没有进行中的战斗喵！先用 trpg_initiative 开始战斗吧。"
@@ -785,7 +974,8 @@ class NextTurnTool(_TRPGBaseTool):
 
         gs["current_turn_index"] = idx
         current = order[idx]
-        self._save_game_session(gs)
+        if not self._save_game_session(gs):
+            return TRPG_PERMISSION_DENIED
 
         tag = "👹" if current.get("is_npc") else "🎭"
         next_idx = (idx + 1) % len(order)
@@ -855,6 +1045,9 @@ class GameSessionTool(_TRPGBaseTool):
         npc_name: str = "", npc_hp: int = 0, npc_ac: int = 10, npc_notes: str = "",
         npc_hp_delta: int = 0,
     ) -> str:
+        denial = self._guard_group(group_id)
+        if denial:
+            return denial
         if action == "start":
             return self._start(group_id, gm_name, system)
 
@@ -944,7 +1137,8 @@ class GameSessionTool(_TRPGBaseTool):
         gs["gm_name"] = gm_name
         gs["system"] = system
         gs["phase"] = "intro"
-        self._save_game_session(gs)
+        if not self._save_game_session(gs):
+            return TRPG_PERMISSION_DENIED
 
         char_list = self._list_chars(group_id)
         char_summary = "\n".join(f"   🎭 {c}" for c in char_list) if char_list else "   (暂无角色，先用 trpg_create_character 创建吧)"

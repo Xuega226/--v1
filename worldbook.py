@@ -362,6 +362,7 @@ class WorldBookManager:
         recursion_depth: int = 3,
         embedder: Any | None = None,
         vector_store: Any | None = None,
+        vector_db_autostart: Any | None = None,
     ):
         self.enabled = enabled
         self.db_path = os.path.abspath(db_path)
@@ -378,6 +379,10 @@ class WorldBookManager:
             modelscope_model,
         )
         self.vector_store = vector_store or QdrantStore(qdrant_url, collection)
+        # Optional QdrantAutostart: brings the local vector database up before
+        # the first collection check. Injected by qq_bot so tests stay offline.
+        self.vector_db_autostart = vector_db_autostart
+        self._vector_db_report: dict[str, Any] = {}
         self._lock = threading.RLock()
         self._warmup_lock = threading.RLock()
         self._warmup_thread: threading.Thread | None = None
@@ -416,6 +421,8 @@ class WorldBookManager:
 
     def _run_warmup(self):
         print("[WorldBook] 正在预热向量模型与 Qdrant…")
+        # Fail-soft: when Qdrant cannot be started, hard rules still apply.
+        self.ensure_vector_db()
         try:
             vector = self.embedder.encode(["未名子 世界书 启动预热"])[0]
             with self._warmup_lock:
@@ -455,6 +462,32 @@ class WorldBookManager:
                 "error": self._warmup_error,
                 "elapsed": max(0.0, (finished or time.time()) - started) if started else 0.0,
             }
+
+    def ensure_vector_db(self) -> dict[str, Any]:
+        """Ask the injected bootstrap to bring Qdrant up before index checks.
+
+        Runs inside the warmup thread; never raises. An exception in the
+        bootstrap only degrades this report, not the warmup.
+        """
+        if self.vector_db_autostart is None:
+            return {}
+        try:
+            report = self.vector_db_autostart.ensure_running()
+        except Exception as exc:  # pragma: no cover - bootstrap is fail-soft too
+            report = {
+                "ok": False,
+                "action": "error",
+                "message": f"向量库自启异常：{type(exc).__name__}: {exc}",
+                "elapsed": 0.0,
+            }
+        with self._warmup_lock:
+            self._vector_db_report = dict(report)
+        return dict(report)
+
+    def vector_db_status(self) -> dict[str, Any]:
+        """Last Qdrant autostart report, empty when autostart is not wired."""
+        with self._warmup_lock:
+            return dict(self._vector_db_report)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -750,6 +783,7 @@ class WorldBookManager:
             "qdrant": self.vector_store.healthy() if self.enabled else False,
             "books": [dict(row) for row in books],
             "warmup": self.warmup_status(),
+            "vector_db": self.vector_db_status(),
         }
 
     def retrieve(
@@ -972,6 +1006,9 @@ class WorldBookManager:
                 ]
                 if status["warmup"]["error"]:
                     lines.append(f"预热提示：{status['warmup']['error'][:180]}")
+                vector_db = status.get("vector_db") or {}
+                if vector_db:
+                    lines.append(f"向量库自启：{vector_db.get('message', '尚未检查')}")
                 if status["books"]:
                     for book in status["books"]:
                         suffix = "，仅跑团" if book["trpg_only"] else ""

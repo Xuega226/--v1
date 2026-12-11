@@ -96,11 +96,19 @@ python main.py --model deepseek-reasoner "1+1等于几？"
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `DEEPSEEK_API_KEY` | — | DeepSeek API Key |
-| `DEEPSEEK_MODEL` | `deepseek-chat` | 模型名称 |
+| `DEEPSEEK_MODEL` | `deepseek-flash` | 模型名称（`deepseek-flash` = DeepSeek-V4.1-Flash） |
 | `AGENT_MAX_TOKENS` | `4096` | 单次生成最大 token 数 |
 | `AGENT_TEMPERATURE` | `0.7` | 生成温度 |
 | `AGENT_MAX_TURNS` | `20` | 单轮对话最大工具调用轮次 |
 | `AGENT_COMPRESS_THRESHOLD` | `8000` | 触发上下文压缩的 token 阈值 |
+| `VISION_ENABLED` | `true` | 是否启用图片识别 |
+| `VISION_API_KEY` | 同 `DEEPSEEK_API_KEY` | 读图接口密钥，留空则复用主密钥 |
+| `VISION_API_BASE_URL` | `https://api.deepseek.com` | 读图接口基地址 |
+| `VISION_MODEL` | 同 `DEEPSEEK_MODEL` | 读图模型，需支持图片输入（`deepseek-v4-pro` 不支持） |
+| `VISION_MAX_IMAGES` | `3` | 单轮最多识别的图片张数 |
+| `VISION_MAX_EDGE` | `1280` | 上传前图片最长边（等比缩放） |
+| `VISION_TIMEOUT` | `120` | 读图请求超时秒数 |
+| `VISION_MAX_TOKENS` | `2400` | 读图生成的 token 上限，需给思考过程留余量 |
 
 ## QQ 社交状态与自然群聊
 
@@ -132,25 +140,72 @@ QQBot 支持 SQLite + Qdrant 世界书：永久规则确定性注入，普通条
 正则和本地中文向量混合检索。聊天历史仍保持原有策略，每轮只注入约
 `WORLD_BOOK_CONTEXT_TOKENS` 个相关 token。
 
-1. 启动 Qdrant：`docker compose -f infra/qdrant/compose.yaml up -d`
+她启动时会**自动加载向量库**：世界书预热先检查 `127.0.0.1:6333`，没响应就依次
+拉起 Docker Desktop、`unnameko-qdrant` 容器并等待 `/healthz` 就绪。之后才加载
+中文向量模型；Docker 不可用时仍按原样降级为关键词 + 永久规则，不会拖垮机器人。
+
+1. 无需手动启动 Qdrant；若想自己管理，可执行
+   `docker compose -f infra/qdrant/compose.yaml up -d`，或设置
+   `WORLD_BOOK_QDRANT_AUTOSTART=false` 关闭自启
 2. 把世界书放入 `qq_workspace/worldbooks`
 3. 在群里执行 `/world import 文件名.json 名称`
 4. 执行 `/world use 名称`；仅跑团使用则执行 `/world use 名称 trpg`
+
+自启超时默认 180 秒（`WORLD_BOOK_QDRANT_AUTOSTART_TIMEOUT`），失败原因会写在
+`qqbot.out.log` 的 `[Qdrant]` 日志里；修好 Docker 后在群里执行 `/world warmup`
+可重试，`/world status` 也能看到最近一次自启结果。
 
 完整格式和命令见 [qq_workspace/worldbooks/README.md](qq_workspace/worldbooks/README.md)。
 
 ## QQ 图片识别
 
-QQBot 可通过本地 PaddleOCR + Qwen3-VL 识别 QQ 图片和被回复消息里的图片：
+QQBot 直接调用 DeepSeek 多模态接口原生读图，**不需要任何本地部署**（旧的 PaddleOCR /
+Ollama / qwen3-vl 链路已移除）：
 
-1. 启动 CPU OCR：`docker compose -f infra/vision/compose.yaml up -d`
-2. 确认 Windows Ollama 已运行，首次执行：`ollama pull qwen3-vl:2b`
-3. 在 QQ 中发送图片并 @机器人、说“看看这张图”，或回复图片说“看看”
-4. 用 `/vision status` 查看 OCR、视觉模型和识别缓存状态
+1. 在 `.env` 里确认 `DEEPSEEK_API_KEY`（读图默认复用它）
+2. 在 QQ 中发送图片并 @机器人、说“看看这张图”，或回复图片说“看看”
+3. 用 `/vision status` 查看读图模型、接口和识别缓存状态
 
-跑团中发给机器人的图片会自动识别。同一轮只处理第一张，识别结果按图片哈希缓存，
-并且只进入当前轮提示，不会把大段图片描述永久塞进聊天上下文。具体部署与降级行为见
-[infra/vision/README.md](infra/vision/README.md)。
+跑团中发给机器人的图片会自动识别。同一轮最多处理 `VISION_MAX_IMAGES` 张（默认 3），
+单张图片的结果按图片哈希缓存，并且只进入当前轮提示，不会把大段图片描述永久塞进聊天上下文。
+
+模型名说明：本 Bot 使用 `deepseek-flash`，它对应的就是 **DeepSeek-V4.1-Flash**
+（2026-09-10 正式发布，原生多模态视觉理解，上下文 1M）。旧名 `deepseek-v4-flash` 与
+`deepseek-v4-flash-vision-exp` 只是**临时兼容别名**，对应模型已退役，服务端会把它们路由到
+V4.1 Flash，因此 `config.py` 统一归一化到正式名 `deepseek-flash`。
+
+`deepseek-v4-pro` 不支持图片输入，且官方将于 **2026-09-14 12:00（北京时间）** 起把所有该名字的
+请求路由到 V4.1 Flash。写 `deepseek-v4.1`、`dsv4.1` 这类口语简称也会被自动归一化。
+
+## QQ B站链接自动总结
+
+群友在群里转发哔哩哔哩视频时，她会自己看一遍再发言：抓取标题、UP 主、简介、分区、时长、播放数据、
+标签和热评，配置了 `BILI_SESSDATA` 之后还能读字幕（人工 CC 或 B站的 AI 字幕）；然后**随机**选择写一条**总结**（讲清这是什么视频、
+大概讲了什么）或一条**感想**（只说自己的看法）。回复会引用原消息并 @ 转发的人。
+
+- 不需要 @她，识别 `bilibili.com/video/BV...`、`av` 号、`b23.tv` 短链和 QQ 分享卡片里的链接；
+- 直接 @她并带链接时不会重复发言，而是把资料带进正常回复一起回答；
+- 同一个视频只总结一次（默认 30 天），并按群冷却 10 分钟、每小时最多 3 条，不会刷屏；
+- 私聊里发链接同样会总结，可用 `BILI_DIGEST_PRIVATE_ENABLED=false` 单独关闭；
+- 抓取被B站风控拦截、视频不可见或模型不可用时她**不发言**，也不占用“已经说过”的名额，之后会重试；
+- 只用项目已有的 `requests`，不新增依赖；没有登录态时功能照常可用。
+- 视频既没有 CC 也没有 B站 AI 字幕时，可用 `BILI_ASR_ENABLED=true` 启用本项目自带的本地
+  Whisper（`whisper_models/small`）先转写音频再总结；只转写前 `BILI_ASR_MAX_SECONDS` 秒，
+  没有字幕的视频回复会多等 20～60 秒。
+
+主人可以在群里或私聊用 `/bili status|on|off`、`/bili mode summary|impression|random`、`/bili reset [all]`
+管理这个功能。完整说明见 [QQBot指令集合.md](QQBot指令集合.md) 第 7 节。
+
+### B站自主巡查（她主动刷B站，在评论区 @ 主人）
+
+除了等链接，她也可以自己按设置去B站热门榜/排行榜刷视频：先读候选的字幕原文，再让模型挑出真正值得看的，然后用**她自己的B站小号**在视频评论区发一条公开评论，开头 `@主人的B站账号`。这条链路会真实地往B站写评论，所以：
+
+- 默认关闭（`BILI_WATCH_ENABLED=false`），必须显式开启；
+- 必须单独配置 `BILI_WATCH_COOKIE`（她自己的小号完整 Cookie，含 `SESSDATA`、`bili_jct`、`DedeUserID`）和 `BILI_WATCH_OWNER_MID` / `BILI_WATCH_OWNER_NAME`；
+- 每条视频只评论一次、每天条数有上限、有运行时段；默认每天只发 1 条，先 `BILI_WATCH_DRY_RUN=true` 预览；
+- **风险**：B站没有第三方 bot 的开放写接口，自动评论有风控、限流甚至封号风险。请使用小号、保持低频、内容克制，不要拿主人的常用账号登录。
+
+主人可以在群里或私聊用 `/bili watch status|on|off|run|dry|reset` 管理；完整配置与首次设置步骤见 [QQBot指令集合.md](QQBot指令集合.md) 第 7.5 节。
 
 ## 未名子原生桌面 Agent
 
@@ -248,7 +303,7 @@ WPF 的“记忆”页可查看长期/候选/归档记忆，支持主人修订�
 
 “感知”页默认全部关闭。剪贴板文本、最近活动窗口标题、Windows UI Automation 控件结构和窗口截图
 都必须逐项勾选并点击；读取结果先进入可见预览，随下一条消息发送后清除。UIA 优先提供控件类型、名称、
-状态与位置，密码控件的内容始终隐藏；读不到自绘或游戏界面时再由截图、OCR 与视觉模型兜底。一次性截图
+状态与位置，密码控件的内容始终隐藏；读不到自绘或游戏界面时再由截图与读图模型兜底。一次性截图
 只保存在系统临时目录，识别完成后立即删除，桌面截图的归一化副本与识别缓存也会同步清除。
 预览中已有内容时，可以在对话框输入具体问题再发送；输入框留空直接点击“发送”，则会自动请未名子概括
 刚刚授权的桌面内容。
@@ -262,8 +317,8 @@ WPF 的“记忆”页可查看长期/候选/归档记忆，支持主人修订�
   跳过权限卡片。
 
 策略可以按进程名维护信任名单和禁止名单，禁止名单始终优先。托盘菜单提供全局“暂停桌面感知”，暂停状态
-会持久保存。感知页会分别说明本地处理和远程数据流：UIA、OCR、变化检测及 Qwen3-VL 在本机运行；只有
-启用“发送筛选后的感知摘要”时，整理后的文字才会进入 DeepSeek 对话，截图原图不会发送给 DeepSeek。
+会持久保存。感知页会分别说明本地处理和远程数据流：UIA 与变化检测在本机运行；窗口截图会发给
+DeepSeek 读图接口做识别，识别后的文字才会进入对话上下文。
 
 “限时陪伴观察”必须单独授权，可锁定启动前最后使用的一个窗口 5 或 15 分钟。观察期间每 2 秒在本机
 采集一次低分辨率变化样本和 UIA 结构，未变化时不调用视觉模型；只有额外勾选视觉许可后，明显变化才会

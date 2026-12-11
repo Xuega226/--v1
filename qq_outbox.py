@@ -13,6 +13,8 @@ import time
 import uuid
 from typing import Any, Callable
 
+from atomic_io import atomic_write_json
+
 
 MESSAGE_TTL = {
     "care": 30 * 60,
@@ -213,7 +215,9 @@ class QQOutbox:
                 current = self._item(payload["outbox_id"])
                 if not current:
                     return False, "发件记录意外丢失", None
-                current["updated_at"] = time.time()
+                # 用本次 tick 的时间基准，而不是挂钟时间：调用方注入 now 时
+                # 日限、最短间隔和"今日已发"都按注入时间计算，混用会互相矛盾。
+                current["updated_at"] = now
                 if receipt.get("ok"):
                     current["status"] = "sent"
                     current["sent_at"] = current["updated_at"]
@@ -522,10 +526,7 @@ class QQOutbox:
 
     def _save(self) -> None:
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        temporary = self.path + ".tmp"
-        with open(temporary, "w", encoding="utf-8") as file:
-            json.dump(self._state, file, ensure_ascii=False, indent=2)
-        os.replace(temporary, self.path)
+        atomic_write_json(self.path, self._state, indent=2)
 
     @staticmethod
     def _valid_time(value: str, fallback: str) -> str:

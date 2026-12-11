@@ -11,6 +11,9 @@ import re
 import threading
 import time
 
+from atomic_io import atomic_write_json
+from event_resolution import resolve_events
+
 
 _POSITIVE_RE = re.compile(r"谢谢|感谢|喜欢你|爱你|可爱|厉害|真棒|辛苦了|早安|晚安|夸夸|抱抱")
 _APOLOGY_RE = re.compile(r"对不起|抱歉|我错了|别生气|不是故意")
@@ -456,6 +459,12 @@ class SocialStateManager:
         relationship["events"] = events[-self.max_events:]
 
     def _capture_open_loop(self, relationship: dict, text: str, message_id, now: float):
+        pending = [item for item in relationship.get("open_loops", [])
+                   if item.get("status", "open") == "open" and float(item.get("created_at", 0)) <= now]
+        for result in resolve_events(text, [str(item.get("text", "")) for item in pending]):
+            pending[result.index].update(status=result.status, resolved_at=now,
+                                         resolution_evidence=result.evidence)
+            self._add_event(relationship, "event_resolution", result.evidence, now)
         match = _OPEN_LOOP_RE.search(text or "")
         if not match:
             return
@@ -470,6 +479,8 @@ class SocialStateManager:
     @staticmethod
     def _due_follow_up(relationship: dict, now: float) -> tuple[str, str]:
         for item in reversed(relationship.get("open_loops", [])):
+            if item.get("status", "open") != "open":
+                continue
             age = now - float(item.get("created_at", 0))
             last_prompted = float(item.get("last_prompted_at", 0))
             since_prompt = math.inf if last_prompted <= 0 else now - last_prompted
@@ -535,10 +546,7 @@ class SocialStateManager:
 
     def _save(self):
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        temp_path = self.path + ".tmp"
-        with open(temp_path, "w", encoding="utf-8") as file:
-            json.dump(self._data, file, ensure_ascii=False, indent=2)
-        os.replace(temp_path, self.path)
+        atomic_write_json(self.path, self._data, indent=2)
 
     @staticmethod
     def _clamp(value: float, low: float, high: float) -> float:
